@@ -17,7 +17,9 @@ export type RubyEvent =
       snapshot?: Snapshot;
     }
   | { type: "exited"; generation: number; exitCode?: number; signal?: number; reason: string }
-  | { type: "unavailable"; message: string };
+  | { type: "unavailable"; message: string }
+  | { type: "loggerNew"; tag: string }
+  | { type: "log"; tag: string; lines: string[] };
 
 export type SubmitResult = { ok: true } | { ok: false; error: string };
 

@@ -77,6 +77,13 @@ pub enum RubyEvent {
     Unavailable {
         message: String,
     },
+    LoggerNew {
+        tag: String,
+    },
+    Log {
+        tag: String,
+        lines: Vec<String>,
+    },
 }
 
 type Sink = Arc<dyn Fn(RubyEvent) + Send + Sync>;
@@ -339,6 +346,31 @@ fn ctrl_reader(inner: Arc<Inner>, generation: u64, rd: UnixStream) {
                     .unwrap_or("")
                     .to_string();
                 emit(&inner, RubyEvent::Started { generation, version });
+            }
+            Some("logger") => {
+                let tag = msg
+                    .get("tag")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                emit(&inner, RubyEvent::LoggerNew { tag });
+            }
+            Some("log") => {
+                let tag = msg
+                    .get("tag")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let lines = msg
+                    .get("lines")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|l| l.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                emit(&inner, RubyEvent::Log { tag, lines });
             }
             _ => {
                 let id = msg.get("id").and_then(|v| v.as_u64()).unwrap_or(0);

@@ -14,6 +14,57 @@ end
 
 STDOUT.sync = STDERR.sync = true
 
+# Serializes every write on the control socket so threads can log at any
+# time without interleaving JSON lines.
+RLS__MUTEX = Mutex.new
+
+# Defined here (not in "(rls)") so it never shows up in the Classes pane.
+class RlsLogger
+  @__rls_sink = nil
+
+  class << self
+    attr_accessor :__rls_sink
+  end
+
+  attr_reader :tag
+
+  def initialize(tag)
+    @tag = tag.inspect
+    __rls_send(op: "logger", tag: @tag)
+  end
+
+  def log(msg)
+    s = __rls_clean(msg)
+    lines = s.split("\n", -1)
+    lines.pop if s.end_with?("\n")
+    lines = [""] if lines.empty?
+    __rls_send(op: "log", tag: @tag, lines: lines)
+    nil
+  end
+
+  def printf(fmt, *args)
+    log(format(fmt, *args))
+  end
+
+  private
+
+  def __rls_clean(msg)
+    msg.to_s.encode(Encoding::UTF_8, invalid: :replace, undef: :replace)
+  rescue StandardError
+    msg.to_s.scrub
+  end
+
+  def __rls_send(h)
+    sink = self.class.__rls_sink
+    return unless sink
+    begin
+      sink.call(h)
+    rescue StandardError
+      nil
+    end
+  end
+end
+
 class RLS__Driver
   def initialize
     @nonce = ENV.fetch("RLS_NONCE")
@@ -42,7 +93,12 @@ class RLS__Driver
     end
     main.singleton_class.__send__(:private, :require)
     sock = UNIXSocket.new(ENV.fetch("RLS_CONTROL"))
-    sock.puts(JSON.generate({ op: "hello", version: RUBY_DESCRIPTION, pid: Process.pid }))
+    RlsLogger.__rls_sink = ->(h) do
+      RLS__MUTEX.synchronize { sock.puts(JSON.generate(h)) }
+    end
+    RLS__MUTEX.synchronize do
+      sock.puts(JSON.generate({ op: "hello", version: RUBY_DESCRIPTION, pid: Process.pid }))
+    end
     sock.each_line do |line|
       req = JSON.parse(line)
       handle(sock, req)
@@ -286,7 +342,7 @@ class RLS__Driver
   end
 
   def reply(sock, msg)
-    sock.puts(JSON.generate(msg))
+    RLS__MUTEX.synchronize { sock.puts(JSON.generate(msg)) }
   end
 end
 

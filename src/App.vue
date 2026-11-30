@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -33,6 +33,7 @@ import GearIcon from "./components/GearIcon.vue";
 import RubyConsole from "./components/RubyConsole.vue";
 import VarList from "./components/VarList.vue";
 import CodeList from "./components/CodeList.vue";
+import LoggerList from "./components/LoggerList.vue";
 import { emptyPanes, type PaneEntry, type Panes } from "./snapshot";
 import { FONT_FAMILY, FONT_SIZE } from "./fonts";
 import {
@@ -44,19 +45,22 @@ import {
   type EditorReady,
   type EditorSave,
 } from "./editor";
-import type { SubmitResult } from "./console";
+import {
+  LOGGER_LINES,
+  LOGGER_READY,
+  LoggerModel,
+  type LoggerReady,
+} from "./logger";
+import type { RubyEvent, SubmitResult } from "./console";
 
 const panes = ref<Panes>(emptyPanes());
-const ctxMenu = ref<{
-  x: number;
-  y: number;
-  area: keyof Panes;
-  entry: PaneEntry;
-} | null>(null);
+type CtxMenu =
+  | { kind: "pane"; x: number; y: number; area: keyof Panes; entry: PaneEntry }
+  | { kind: "logger"; x: number; y: number; tag: string };
+const ctxMenu = ref<CtxMenu | null>(null);
 const ctxMenuEl = ref<HTMLElement | null>(null);
 
-async function openCtxMenu(area: keyof Panes, entry: PaneEntry, e: MouseEvent) {
-  ctxMenu.value = { x: e.clientX, y: e.clientY, area, entry };
+async function clampCtxMenu() {
   await nextTick();
   const el = ctxMenuEl.value;
   const m = ctxMenu.value;
@@ -69,16 +73,40 @@ async function openCtxMenu(area: keyof Panes, entry: PaneEntry, e: MouseEvent) {
   };
 }
 
+function openCtxMenu(area: keyof Panes, entry: PaneEntry, e: MouseEvent) {
+  ctxMenu.value = { kind: "pane", x: e.clientX, y: e.clientY, area, entry };
+  void clampCtxMenu();
+}
+
+function openLoggerCtxMenu(tag: string, e: MouseEvent) {
+  ctxMenu.value = { kind: "logger", x: e.clientX, y: e.clientY, tag };
+  void clampCtxMenu();
+}
+
 function closeCtxMenu() {
   ctxMenu.value = null;
 }
 
 function removeCtxEntry() {
   const m = ctxMenu.value;
-  if (!m) return;
+  if (!m || m.kind !== "pane") return;
   ctxMenu.value = null;
   void consoleRef.value?.remove(m.area, m.entry);
   consoleRef.value?.focus();
+}
+
+function openLoggerCtx() {
+  const m = ctxMenu.value;
+  if (!m || m.kind !== "logger") return;
+  ctxMenu.value = null;
+  void openLogger(m.tag);
+}
+
+function removeLoggerCtx() {
+  const m = ctxMenu.value;
+  if (!m || m.kind !== "logger") return;
+  ctxMenu.value = null;
+  removeLogger(m.tag);
 }
 
 interface EditorDef {
@@ -110,7 +138,7 @@ function openEditor(def: EditorDef, title: string, key?: string) {
 
 function editCtxEntry() {
   const m = ctxMenu.value;
-  if (!m) return;
+  if (!m || m.kind !== "pane") return;
   ctxMenu.value = null;
   const key = `${m.area}:${m.entry.name}`;
   const existing = editors.get(key);
@@ -128,6 +156,63 @@ function editCtxEntry() {
     `Edit ${m.entry.name}`,
     key,
   );
+}
+
+const loggers = reactive(new LoggerModel());
+const loggerWins = new Map<string, { label: string; win: WebviewWindow }>();
+const loggerTags = new Map<string, string>();
+const loggerPending = new Set<string>();
+let loggerSeq = 0;
+
+// Coalesce LOGGER_LINES emits to at most one per animation frame per tag,
+// so a log storm can't flood IPC.
+function pushLoggerLines(tag: string) {
+  if (!loggerWins.has(tag) || loggerPending.has(tag)) return;
+  loggerPending.add(tag);
+  requestAnimationFrame(() => {
+    loggerPending.delete(tag);
+    const w = loggerWins.get(tag);
+    if (!w) return;
+    const entry = loggers.get(tag);
+    void emitTo(w.label, LOGGER_LINES, {
+      tag,
+      lines: entry ? [...entry.lines] : [],
+    });
+  });
+}
+
+async function openLogger(tag: string) {
+  const existing = loggerWins.get(tag);
+  if (existing) {
+    await existing.win.unminimize();
+    await existing.win.show();
+    await existing.win.setFocus();
+    return;
+  }
+  const label = `logger-${++loggerSeq}`;
+  const win = new WebviewWindow(label, {
+    url: "index.html?logger=" + encodeURIComponent(label),
+    title: tag,
+    width: 640,
+    height: 420,
+  });
+  const w = { label, win };
+  loggerWins.set(tag, w);
+  loggerTags.set(label, tag);
+  void win.once("tauri://destroyed", () => {
+    if (loggerWins.get(tag) === w) loggerWins.delete(tag);
+    loggerTags.delete(label);
+  });
+}
+
+function removeLogger(tag: string) {
+  loggers.remove(tag);
+  const w = loggerWins.get(tag);
+  if (w) {
+    loggerWins.delete(tag);
+    loggerTags.delete(w.label);
+    void w.win.close();
+  }
 }
 
 function onEditLines(text: string) {
@@ -702,6 +787,7 @@ const gridStyle = computed(() => ({
 
 let resizeObserver: ResizeObserver | null = null;
 let unlistenMenuOpen: (() => void) | null = null;
+let unlistenRuby: (() => void) | null = null;
 const unlistenEditor: (() => void)[] = [];
 
 onMounted(async () => {
@@ -719,6 +805,28 @@ onMounted(async () => {
   document.addEventListener("keydown", onKeyDown);
 
   unlistenMenuOpen = await listen("menu-open", () => chooseDirectory());
+
+  unlistenRuby = await listen<RubyEvent>("ruby-event", (e) => {
+    const ev = e.payload;
+    if (ev.type === "loggerNew") {
+      loggers.open(ev.tag);
+      pushLoggerLines(ev.tag);
+    } else if (ev.type === "log") {
+      if (loggers.log(ev.tag, ev.lines)) pushLoggerLines(ev.tag);
+    }
+  });
+
+  unlistenEditor.push(
+    await listen<LoggerReady>(LOGGER_READY, async (e) => {
+      const tag = loggerTags.get(e.payload.label);
+      if (tag == null) return;
+      const entry = loggers.get(tag);
+      await emitTo(e.payload.label, LOGGER_LINES, {
+        tag,
+        lines: entry ? [...entry.lines] : [],
+      });
+    }),
+  );
 
   unlistenEditor.push(
     await listen<EditorReady>(EDITOR_READY, async (e) => {
@@ -758,6 +866,7 @@ onUnmounted(() => {
   document.removeEventListener("keydown", onKeyDown);
   resizeObserver?.disconnect();
   unlistenMenuOpen?.();
+  unlistenRuby?.();
   unlistenEditor.forEach((u) => u());
 });
 </script>
@@ -900,7 +1009,7 @@ onUnmounted(() => {
     </div>
     <section class="pane side" :style="{ width: `${rightFraction * 100}%` }">
       <div class="area"><div v-if="!panes.methods.length" class="area-hint">Functions</div><CodeList :entries="panes.methods" @restore="restoreEntry" @menu="(e, ev) => openCtxMenu('methods', e, ev)" /></div>
-      <div class="area"></div>
+      <div class="area"><div v-if="!loggers.entries.length" class="area-hint">Logger</div><LoggerList :entries="loggers.entries" @open="(tag) => void openLogger(tag)" @menu="(tag, ev) => openLoggerCtxMenu(tag, ev)" /></div>
     </section>
     <div
       v-if="ctxMenu"
@@ -908,8 +1017,14 @@ onUnmounted(() => {
       class="ctx-menu"
       :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
     >
-      <div class="menu-item" role="menuitem" @click="editCtxEntry">Edit</div>
-      <div class="menu-item" role="menuitem" @click="removeCtxEntry">Remove</div>
+      <template v-if="ctxMenu.kind === 'pane'">
+        <div class="menu-item" role="menuitem" @click="editCtxEntry">Edit</div>
+        <div class="menu-item" role="menuitem" @click="removeCtxEntry">Remove</div>
+      </template>
+      <template v-else>
+        <div class="menu-item" role="menuitem" @click="openLoggerCtx">Open</div>
+        <div class="menu-item" role="menuitem" @click="removeLoggerCtx">Remove</div>
+      </template>
     </div>
   </div>
 </template>

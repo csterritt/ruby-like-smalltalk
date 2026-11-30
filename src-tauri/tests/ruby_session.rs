@@ -1147,3 +1147,248 @@ fn v12_requires_snapshot() {
     );
     scn.finish();
 }
+
+// ---------- RlsLogger scenarios ----------
+
+fn is_logger_new(ev: &Value, tag: &str) -> bool {
+    ev.get("type").and_then(|t| t.as_str()) == Some("loggerNew")
+        && ev.get("tag").and_then(|v| v.as_str()) == Some(tag)
+}
+
+fn is_log(ev: &Value, tag: &str) -> bool {
+    ev.get("type").and_then(|t| t.as_str()) == Some("log")
+        && ev.get("tag").and_then(|v| v.as_str()) == Some(tag)
+}
+
+fn log_lines(ev: &Value) -> Vec<String> {
+    ev.get("lines")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|l| l.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn log_line_sets(scn: &mut Scn, tag: &str) -> Vec<Vec<String>> {
+    scn.events_where(|ev| is_log(ev, tag))
+        .iter()
+        .map(|ev| log_lines(ev))
+        .collect()
+}
+
+#[test]
+fn l01_new_emits_logger_new() {
+    let mut scn = Scn::new(
+        "L01",
+        "C1",
+        "RlsLogger.new emits loggerNew with the inspected tag",
+        "loggerNew ':some_tag' and '\"str\"'",
+    );
+    scn.eval_and_wait("RlsLogger.new :some_tag");
+    scn.eval_and_wait("RlsLogger.new \"str\"");
+    scn.drain(|ev| is_logger_new(ev, ":some_tag"), Duration::from_secs(2));
+    scn.drain(|ev| is_logger_new(ev, "\"str\""), Duration::from_secs(2));
+    let news = scn.events_where(|ev| {
+        ev.get("type").and_then(|t| t.as_str()) == Some("loggerNew")
+    });
+    let tags: Vec<&str> = news
+        .iter()
+        .filter_map(|ev| ev.get("tag").and_then(|v| v.as_str()))
+        .collect();
+    scn.check(
+        tags.contains(&":some_tag"),
+        format!("no loggerNew ':some_tag': {tags:?}"),
+    );
+    scn.check(
+        tags.contains(&"\"str\""),
+        format!("no loggerNew '\"str\"': {tags:?}"),
+    );
+    scn.finish();
+}
+
+#[test]
+fn l02_log_splits_lines() {
+    let mut scn = Scn::new(
+        "L02",
+        "C2",
+        "log delivers lines; multiline and non-string handled",
+        "['hello'], ['42'], ['x','y'], ['']",
+    );
+    scn.eval_and_wait("l = RlsLogger.new :a; l.log \"hello\"; l.log 42");
+    scn.eval_and_wait("l.log \"x\ny\n\"");
+    scn.eval_and_wait("l.log \"\"");
+    let sets = log_line_sets(&mut scn, ":a");
+    scn.expect_eq(
+        sets,
+        vec![
+            vec!["hello".to_string()],
+            vec!["42".to_string()],
+            vec!["x".to_string(), "y".to_string()],
+            vec!["".to_string()],
+        ],
+        "log events for :a",
+    );
+    scn.finish();
+}
+
+#[test]
+fn l03_printf_formats_and_bad_format_errors() {
+    let mut scn = Scn::new(
+        "L03",
+        "C2",
+        "printf formats; a bad format raises ArgumentError",
+        "['Format n=5']; ArgumentError; session usable",
+    );
+    scn.eval_and_wait("l = RlsLogger.new :p");
+    scn.eval_and_wait("l.printf \"Format %s=%d\", \"n\", 5");
+    let sets = log_line_sets(&mut scn, ":p");
+    scn.check(
+        sets.contains(&vec!["Format n=5".to_string()]),
+        format!("log sets: {sets:?}"),
+    );
+    let ev = scn.eval_and_wait("l.printf \"%d\", \"x\"").unwrap_or_default();
+    scn.expect_eq(status_of(&ev), Some("error".to_string()), "status");
+    scn.expect_eq(
+        field_str(&ev, "class"),
+        Some("ArgumentError".to_string()),
+        "class",
+    );
+    let v = scn.eval_value("1 + 1");
+    scn.expect_eq(v, Some("2".to_string()), "session usable");
+    scn.finish();
+}
+
+#[test]
+fn l04_renew_emits_logger_new_again() {
+    let mut scn = Scn::new(
+        "L04",
+        "C9",
+        "RlsLogger.new on the same tag emits loggerNew each time",
+        "two loggerNew ':a' events",
+    );
+    scn.eval_and_wait("RlsLogger.new :a");
+    scn.eval_and_wait("RlsLogger.new :a");
+    let news = scn.events_where(|ev| is_logger_new(ev, ":a"));
+    scn.expect_eq(news.len(), 2usize, "loggerNew count for :a");
+    scn.finish();
+}
+
+#[test]
+fn l05_logger_in_def_and_thread() {
+    let mut scn = Scn::new(
+        "L05",
+        "C1/C12",
+        "loggers work inside defs and from threads after the eval",
+        "log 'fromdef'; 'late' arrives after the result",
+    );
+    scn.eval_and_wait("def mk\n  RlsLogger.new(:d).log \"fromdef\"\nend");
+    scn.eval_and_wait("mk");
+    scn.drain(|ev| is_log(ev, ":d"), Duration::from_secs(2));
+    let sets = log_line_sets(&mut scn, ":d");
+    scn.check(
+        sets.contains(&vec!["fromdef".to_string()]),
+        format!("log sets for :d: {sets:?}"),
+    );
+
+    let id = scn.eval_id("Thread.new { sleep 0.3; RlsLogger.new(:t).log \"late\" }; :ok");
+    scn.drain(|ev| result_for(ev, id), RESULT_WAIT);
+    let result_pos = scn
+        .rig()
+        .events
+        .iter()
+        .position(|(_, ev)| result_for(ev, id));
+    scn.check(result_pos.is_some(), "no result".to_string());
+    scn.drain(|ev| is_log(ev, ":t"), Duration::from_secs(3));
+    let log_pos = scn.rig().events.iter().position(|(_, ev)| is_log(ev, ":t"));
+    match (result_pos, log_pos) {
+        (Some(r), Some(l)) => {
+            scn.check(l > r, format!("log at {l} not after result at {r}"));
+            let sets = log_line_sets(&mut scn, ":t");
+            scn.check(
+                sets.contains(&vec!["late".to_string()]),
+                format!("log sets for :t: {sets:?}"),
+            );
+        }
+        _ => scn.check(false, format!("result {result_pos:?}, log {log_pos:?}")),
+    }
+    scn.finish();
+}
+
+#[test]
+fn l06_log_precedes_result_and_not_in_classes() {
+    let mut scn = Scn::new(
+        "L06",
+        "C12",
+        "logs written during an eval precede its result; RlsLogger hidden",
+        "log index < result index; classes lack RlsLogger",
+    );
+    let id = scn.eval_id("l = RlsLogger.new :o; l.log \"before\"; 1");
+    scn.drain(|ev| result_for(ev, id), RESULT_WAIT);
+    let result_pos = scn
+        .rig()
+        .events
+        .iter()
+        .position(|(_, ev)| result_for(ev, id));
+    let log_pos = scn.rig().events.iter().position(|(_, ev)| is_log(ev, ":o"));
+    match (result_pos, log_pos) {
+        (Some(r), Some(l)) => {
+            scn.check(l < r, format!("log at {l} not before result at {r}"))
+        }
+        _ => scn.check(false, format!("result {result_pos:?}, log {log_pos:?}")),
+    }
+    let ev = scn.first_result(id).unwrap_or_default();
+    let classes = snap_entries(&ev, "classes");
+    scn.check(
+        !classes.iter().any(|(n, _)| n == "RlsLogger"),
+        format!("RlsLogger in classes: {classes:?}"),
+    );
+    scn.finish();
+}
+
+#[test]
+fn l07_log_storm_is_fast() {
+    let mut scn = Scn::new(
+        "L07",
+        "C12",
+        "5000 log calls in one eval all arrive quickly",
+        "all 5000 log events; eval under 2000 ms",
+    );
+    let at = Instant::now();
+    let id = scn.eval_id("l = RlsLogger.new :p; 5000.times { |i| l.log \"line #{i}\" }");
+    scn.drain(|ev| result_for(ev, id), Duration::from_secs(10));
+    scn.drain(
+        |ev| is_log(ev, ":p") && log_lines(ev).first().map(|s| s.as_str()) == Some("line 4999"),
+        Duration::from_secs(5),
+    );
+    let ms = at.elapsed().as_millis() as u64;
+    scn.metric("5000 logs eval", ms, "ms", 2000);
+    scn.check(ms <= 2000, format!("eval took {ms}ms > 2000ms"));
+    let sets = log_line_sets(&mut scn, ":p");
+    scn.expect_eq(sets.len(), 5000usize, "log event count for :p");
+    scn.finish();
+}
+
+#[test]
+fn l08_ctrlc_during_log_loop() {
+    let mut scn = Scn::new(
+        "L08",
+        "C12",
+        "Ctrl-C interrupts a tight log loop",
+        "interrupted within 3000 ms; session usable",
+    );
+    let id = scn.eval_id("l = RlsLogger.new :spin; loop { l.log \"x\" }");
+    std::thread::sleep(Duration::from_millis(300));
+    let at = Instant::now();
+    let action = scn.interrupt();
+    scn.expect_eq(action, "interrupt", "interrupt()");
+    scn.drain(|ev| result_for(ev, id), Duration::from_millis(3000));
+    let ms = at.elapsed().as_millis() as u64;
+    scn.metric("ctrl-c during log loop", ms, "ms", 3000);
+    let status = scn.first_result(id).and_then(|e| status_of(&e));
+    scn.expect_eq(status, Some("interrupted".to_string()), "status");
+    let v = scn.eval_value("1 + 1");
+    scn.expect_eq(v, Some("2".to_string()), "1 + 1 after interrupt");
+    scn.finish();
+}
