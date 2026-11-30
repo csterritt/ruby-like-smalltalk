@@ -206,6 +206,28 @@ test("C02 multi-line entry", async () => {
   s.finish();
 });
 
+test("C02b multi-line entry auto-indents Ruby", async () => {
+  const finalCode = "def f\n  if x\n    x = 1\n  end\nend\n";
+  const s = new Scn("C02b", "multi-line auto-indent", "two spaces per Ruby indent level");
+  s.checkImpl = async (code) => code === finalCode;
+  s.model.setLine("def f");
+  await s.model.enter();
+  s.expectEq(s.state.line, "  ", "def body indent");
+  s.model.setLine(s.state.line + "if x");
+  await s.model.enter();
+  s.expectEq(s.state.line, "    ", "if body indent");
+  s.model.setLine(s.state.line + "x = 1");
+  await s.model.enter();
+  s.model.setLine(s.state.line + "end");
+  await s.model.enter();
+  s.expectEq(s.state.pending[3], "  end", "inner end dedented");
+  s.expectEq(s.state.line, "  ", "outer body indent");
+  s.model.setLine(s.state.line + "end");
+  await s.model.enter();
+  s.expectEq(s.calls[s.calls.length - 1], { op: "eval", arg: finalCode }, "formatted eval");
+  s.finish();
+});
+
 test("C03 ctrl-C cancels entry", async () => {
   const s = new Scn("C03", "ctrl-C cancels entry", "lines flushed cancelled, no interrupt");
   s.checkImpl = async () => false;
@@ -404,6 +426,7 @@ test("C10 blank enter", async () => {
   s.checkImpl = async () => false;
   s.model.setLine("def f");
   await s.model.enter();
+  s.model.setLine("");
   await s.model.enter(); // blank line while pending
   s.expectEq(s.calls[s.calls.length - 1], { op: "check", arg: "def f\n\n" }, "blank checks with pending");
   s.expectEq(s.state.pending, ["def f", ""], "pending grew");

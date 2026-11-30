@@ -12,6 +12,7 @@ import {
   type EditorInit,
   type EditorResult,
 } from "./editor";
+import { insertRubyNewline, reindentRubyClosingLine, RUBY_INDENT_UNIT } from "./rubyIndent";
 
 const label = new URLSearchParams(location.search).get("editor") ?? "";
 const text = ref("");
@@ -63,15 +64,40 @@ function save() {
   void emitTo("main", EDITOR_SAVE, { label, code: text.value });
 }
 
+async function onInput(e: Event) {
+  const el = e.target as HTMLTextAreaElement;
+  const value = el.value;
+  const caret = el.selectionStart ?? 0;
+  if ((el.selectionEnd ?? caret) !== caret) return;
+  await nextTick();
+  if (el.value !== value || el.selectionStart !== caret || el.selectionEnd !== caret) return;
+  const adjusted = reindentRubyClosingLine(value, caret);
+  if (!adjusted) return;
+  text.value = adjusted.text;
+  await nextTick();
+  el.selectionStart = el.selectionEnd = adjusted.caret;
+}
+
 async function onKey(e: KeyboardEvent) {
-  if (e.key !== "Tab") return;
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const el = e.target as HTMLTextAreaElement;
+    const s = el.selectionStart ?? 0;
+    const t = el.selectionEnd ?? s;
+    text.value = text.value.slice(0, s) + RUBY_INDENT_UNIT + text.value.slice(t);
+    await nextTick();
+    el.selectionStart = el.selectionEnd = s + RUBY_INDENT_UNIT.length;
+    return;
+  }
+  if (e.key !== "Enter") return;
   e.preventDefault();
   const el = e.target as HTMLTextAreaElement;
   const s = el.selectionStart ?? 0;
   const t = el.selectionEnd ?? s;
-  text.value = text.value.slice(0, s) + "  " + text.value.slice(t);
+  const inserted = insertRubyNewline(text.value, s, t);
+  text.value = inserted.text;
   await nextTick();
-  el.selectionStart = el.selectionEnd = s + 2;
+  el.selectionStart = el.selectionEnd = inserted.caret;
 }
 </script>
 
@@ -90,6 +116,7 @@ async function onKey(e: KeyboardEvent) {
       class="editor-text"
       spellcheck="false"
       autocomplete="off"
+      @input="onInput"
       @keydown="onKey"
     ></textarea>
   </div>

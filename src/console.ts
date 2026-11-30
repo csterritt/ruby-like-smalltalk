@@ -1,4 +1,5 @@
 import { emptyPanes, mergePanes, staleAll, type PaneEntry, type Panes, type Snapshot } from "./snapshot";
+import { rubyIndentAfter } from "./rubyIndent";
 
 export type RubyEvent =
   | { type: "started"; generation: number; version: string }
@@ -183,6 +184,10 @@ export class ConsoleModel {
       st.line = "";
       return;
     }
+    const indents = rubyIndentAfter(st.pending, st.line);
+    if (indents.currentIndent !== undefined) {
+      st.line = indents.currentIndent + st.line.replace(/^[ \t]+/, "");
+    }
     const lines = [...st.pending, st.line];
     const code = lines.join("\n") + "\n";
     this.setMode("checking");
@@ -198,7 +203,7 @@ export class ConsoleModel {
     if (seq !== this.checkSeq) return; // cancelled while checking
     if (!complete) {
       st.pending.push(st.line);
-      st.line = "";
+      st.line = indents.nextIndent;
       this.setMode("idle");
       return;
     }
