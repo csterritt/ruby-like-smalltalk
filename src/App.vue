@@ -33,7 +33,7 @@ import GearIcon from "./components/GearIcon.vue";
 import RubyConsole from "./components/RubyConsole.vue";
 import VarList from "./components/VarList.vue";
 import CodeList from "./components/CodeList.vue";
-import LoggerList from "./components/LoggerList.vue";
+import LoggerLinesView from "./components/LoggerLines.vue";
 import { emptyPanes, type PaneEntry, type Panes } from "./snapshot";
 import { FONT_FAMILY, FONT_SIZE } from "./fonts";
 import {
@@ -211,6 +211,11 @@ async function openLogger(tag: string) {
     if (loggerWins.get(tag) === w) loggerWins.delete(tag);
     loggerTags.delete(label);
   });
+}
+
+function onLoggerDblClick(tag: string) {
+  window.getSelection()?.removeAllRanges();
+  void openLogger(tag);
 }
 
 function removeLogger(tag: string) {
@@ -1017,7 +1022,18 @@ onUnmounted(() => {
     </div>
     <section class="pane side" :style="{ width: `${rightFraction * 100}%` }">
       <div class="area"><div v-if="!panes.methods.length" class="area-hint">Functions</div><CodeList :entries="panes.methods" @restore="restoreEntry" @menu="(e, ev) => openCtxMenu('methods', e, ev)" /></div>
-      <div class="area"><div v-if="!loggers.entries.length" class="area-hint">Logger</div><LoggerList :entries="loggers.entries" @open="(tag) => void openLogger(tag)" @menu="(tag, ev) => openLoggerCtxMenu(tag, ev)" /></div>
+      <div class="area logger-area">
+        <div v-if="!loggers.entries.length" class="area-hint">Logger</div>
+        <div
+          v-for="entry in loggers.entries"
+          :key="entry.tag"
+          class="logger-pane"
+          @contextmenu.prevent="openLoggerCtxMenu(entry.tag, $event)"
+        >
+          <div class="logger-tag" @dblclick="onLoggerDblClick(entry.tag)">{{ entry.tag }}</div>
+          <LoggerLinesView class="logger-body" :lines="entry.lines" />
+        </div>
+      </div>
     </section>
     <div
       v-if="ctxMenu"
@@ -1098,6 +1114,40 @@ body.dragging {
 .area-hint {
   color: #777;
   user-select: none;
+}
+
+.logger-area {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.logger-area .area-hint {
+  padding: 4px 8px;
+}
+
+.logger-pane {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.logger-pane + .logger-pane {
+  border-top: 1px solid #888;
+}
+
+.logger-tag {
+  flex: none;
+  padding: 4px 8px 0;
+  color: #777;
+  user-select: none;
+}
+
+.logger-body {
+  flex: 1 1 0;
+  min-height: 0;
 }
 
 .dir-header {
@@ -1394,7 +1444,12 @@ body.dragging {
     border-top-color: #777;
   }
 
-  .area-hint {
+  .logger-pane + .logger-pane {
+    border-top-color: #777;
+  }
+
+  .area-hint,
+  .logger-tag {
     color: #999;
   }
 

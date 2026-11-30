@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 const props = defineProps<{ lines: string[] }>();
 
 const scrollEl = ref<HTMLElement | null>(null);
 let stuckToBottom = true;
+let resizeObserver: ResizeObserver | null = null;
 
 function nearBottom(el: HTMLElement): boolean {
   return el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
+}
+
+function scrollToBottom() {
+  const el = scrollEl.value;
+  if (el) el.scrollTop = el.scrollHeight;
 }
 
 function onScroll() {
@@ -26,6 +32,20 @@ watch(
   },
   { deep: true },
 );
+
+onMounted(() => {
+  const el = scrollEl.value;
+  scrollToBottom();
+  if (!el) return;
+  resizeObserver = new ResizeObserver(() => {
+    if (stuckToBottom) scrollToBottom();
+  });
+  resizeObserver.observe(el);
+});
+
+onUnmounted(() => {
+  resizeObserver?.disconnect();
+});
 </script>
 
 <template>
