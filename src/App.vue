@@ -6,6 +6,17 @@ import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { layoutColumns } from "./columns";
 import {
+  compareEntries,
+  displayName,
+  flattenTree,
+  formatMtime,
+  sortTree,
+  type DirEntry,
+  type DirMode,
+  type DirRow,
+  type TreeRoot,
+} from "./dirlist";
+import {
   clampPos,
   isPaged,
   layout,
@@ -172,15 +183,11 @@ const dirError = ref<string | null>(null);
 const loading = ref(false);
 const measuring = ref(false);
 const entries = ref<DirEntry[]>([]);
+const treeRoot = ref<TreeRoot>({ items: [] });
+const dirMode = ref<DirMode>("columns");
 const rows = ref(0);
 const colWidths = ref<number[]>([]);
 const columnGap = ref(0);
-
-interface DirEntry {
-  name: string;
-  path: string;
-  isDir: boolean;
-}
 
 type FileDisplaySeg =
   | { kind: "rows"; row: number; rows: number; lines: { index: number; text: string }[] }
@@ -418,10 +425,6 @@ function closeFile() {
   }
 }
 
-function displayName(entry: DirEntry) {
-  return entry.isDir ? entry.name + "/" : entry.name;
-}
-
 const middlePane = ref<HTMLElement | null>(null);
 const dirBody = ref<HTMLElement | null>(null);
 const rowMeasure = ref<HTMLElement | null>(null);
@@ -477,7 +480,10 @@ async function measureEntries() {
   await document.fonts.ready;
   await nextTick();
   const el = gridEl.value;
-  if (!el) return;
+  if (!el) {
+    measuring.value = false;
+    return;
+  }
   cachedWidths = Array.from(el.querySelectorAll(".file-name")).map(
     (item) => Math.ceil(item.getBoundingClientRect().width) + 1
   );
@@ -486,19 +492,45 @@ async function measureEntries() {
 }
 
 async function showEntries(list: DirEntry[]) {
-  list.sort(
-    (a, b) =>
-      Number(b.name === "..") - Number(a.name === "..") ||
-      a.name.localeCompare(b.name)
-  );
+  list.sort(compareEntries);
   loading.value = false;
-  if (list.length === 0) {
-    entries.value = list;
-    return;
-  }
-  measuring.value = true;
   entries.value = list;
+  if (list.length === 0 || dirMode.value !== "columns") return;
+  measuring.value = true;
   await measureEntries();
+}
+
+const listRows = computed<DirRow[]>(() => {
+  if (dirMode.value === "tree") {
+    return flattenTree(treeRoot.value.items, treeRoot.value.hiddenChildren);
+  }
+  if (dirMode.value === "long") {
+    return entries.value.map((entry) => ({
+      kind: "entry" as const,
+      entry,
+      depth: 0,
+    }));
+  }
+  return [];
+});
+
+const listEmpty = computed(() =>
+  dirMode.value === "tree"
+    ? treeRoot.value.items.length === 0
+    : entries.value.length === 0
+);
+
+async function fetchDir(path: string) {
+  if (dirMode.value === "tree") {
+    const root = await invoke<TreeRoot>("list_dir_tree", { path });
+    treeRoot.value = { ...root, items: sortTree(root.items) };
+    entries.value = [];
+    loading.value = false;
+  } else {
+    treeRoot.value = { items: [] };
+    const list = await invoke<DirEntry[]>("list_dir", { path });
+    await showEntries(list);
+  }
 }
 
 async function openDir() {
@@ -507,23 +539,25 @@ async function openDir() {
   dirError.value = null;
   loading.value = true;
   entries.value = [];
-  let list: DirEntry[];
+  treeRoot.value = { items: [] };
   try {
-    list = await invoke<DirEntry[]>("list_dir", { path: cwd.value });
+    await fetchDir(cwd.value);
   } catch (e) {
     dirError.value = String(e);
-    loading.value = false;
-    return;
   }
-  await showEntries(list);
+  loading.value = false;
 }
 
 async function enterDir(path: string) {
-  const list = await invoke<DirEntry[]>("list_dir", { path });
+  await fetchDir(path);
   cwd.value = path;
   dirError.value = null;
   if (dropdown.value) dropdown.value.scrollTop = 0;
-  await showEntries(list);
+}
+
+function setDirMode(mode: DirMode) {
+  dirMode.value = dirMode.value === mode ? "columns" : mode;
+  void openDir();
 }
 
 function openEntry(entry: DirEntry) {
@@ -741,14 +775,28 @@ onUnmounted(() => {
     <section ref="middlePane" class="pane middle">
       <div ref="dirHeader" class="dir-header">
         <span class="dir-path" @click="toggleDir">{{ cwd }}</span>
-        <button
-          ref="gearButton"
-          class="gear-button"
-          aria-label="Settings"
-          @click="toggleMenu"
-        >
-          <GearIcon />
-        </button>
+        <div class="header-end">
+          <div v-if="dirOpen" class="dir-modes">
+            <button
+              class="mode-button"
+              :class="{ active: dirMode === 'long' }"
+              @click="setDirMode('long')"
+            >Long</button>
+            <button
+              class="mode-button"
+              :class="{ active: dirMode === 'tree' }"
+              @click="setDirMode('tree')"
+            >Tree</button>
+          </div>
+          <button
+            ref="gearButton"
+            class="gear-button"
+            aria-label="Settings"
+            @click="toggleMenu"
+          >
+            <GearIcon />
+          </button>
+        </div>
         <div v-if="menuOpen" ref="menuEl" class="dir-menu">
           <div class="menu-item" role="menuitem" @click="chooseDirectory">
             Open...
@@ -768,9 +816,9 @@ onUnmounted(() => {
         <div v-if="dirOpen" ref="dropdown" class="dir-dropdown">
           <span ref="gapEl" class="gap-measure" aria-hidden="true">{{ "  " }}</span>
           <div v-if="dirError" class="dir-message">{{ dirError }}</div>
-          <div v-else-if="!loading && entries.length === 0" class="dir-message">(empty)</div>
+          <div v-else-if="!loading && listEmpty" class="dir-message">(empty)</div>
           <div
-            v-else-if="!loading"
+            v-else-if="!loading && dirMode === 'columns'"
             ref="gridEl"
             class="dir-grid"
             :class="{ measuring }"
@@ -783,6 +831,29 @@ onUnmounted(() => {
               :path="entry.path"
               :open="() => openEntry(entry)"
             />
+          </div>
+          <div v-else-if="!loading" class="dir-list">
+            <div v-for="(row, i) in listRows" :key="i" class="dir-row">
+              <template v-if="row.kind === 'entry'">
+                <span class="cell perms">{{ row.entry.permissions }}</span>
+                <span class="cell size">{{ row.entry.size }}</span>
+                <span class="cell owner">{{ row.entry.owner }}</span>
+                <span class="cell mtime">{{ formatMtime(row.entry.mtimeMs) }}</span>
+                <span
+                  class="cell name"
+                  :style="{ paddingLeft: `${row.depth * 2}ch` }"
+                ><FileName
+                  :name="displayName(row.entry)"
+                  :path="row.entry.path"
+                  :open="() => openEntry(row.entry)"
+                /></span>
+              </template>
+              <span
+                v-else
+                class="cell notice"
+                :style="{ paddingLeft: `${row.depth * 2}ch` }"
+              >{{ row.text }}</span>
+            </div>
           </div>
         </div>
         <div
@@ -921,6 +992,48 @@ body.dragging {
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
+}
+
+.header-end {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 8px;
+  background-color: #f6f6f6;
+  pointer-events: none;
+}
+
+.header-end > * {
+  pointer-events: auto;
+}
+
+.dir-modes {
+  display: flex;
+  gap: 4px;
+}
+
+.mode-button {
+  border: 1px solid #888;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.75em;
+  padding: 0 6px;
+  cursor: pointer;
+}
+
+.mode-button:hover {
+  background-color: rgba(128, 128, 128, 0.2);
+}
+
+.mode-button.active {
+  background-color: rgba(128, 128, 128, 0.35);
 }
 
 .gear-button {
@@ -1085,6 +1198,31 @@ body.dragging {
   flex: none;
 }
 
+.dir-list {
+  display: grid;
+  grid-template-columns: repeat(4, max-content) max-content;
+  column-gap: 1ch;
+  width: max-content;
+  min-width: 100%;
+}
+
+.dir-row {
+  display: contents;
+}
+
+.dir-row .cell {
+  white-space: pre;
+}
+
+.dir-row .size {
+  text-align: right;
+}
+
+.dir-row .notice {
+  grid-column: 1 / -1;
+  color: #777;
+}
+
 .gap-measure {
   position: absolute;
   visibility: hidden;
@@ -1138,6 +1276,18 @@ body.dragging {
 
   .dir-dropdown {
     background-color: #2f2f2f;
+  }
+
+  .header-end {
+    background-color: #2f2f2f;
+  }
+
+  .mode-button {
+    border-color: #777;
+  }
+
+  .dir-row .notice {
+    color: #999;
   }
 
   .dir-menu,

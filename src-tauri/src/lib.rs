@@ -23,34 +23,263 @@ struct DirEntry {
     name: String,
     path: String,
     is_dir: bool,
+    is_link: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_target: Option<String>,
+    permissions: String,
+    size: u64,
+    owner: String,
+    mtime_ms: i64,
 }
 
-#[tauri::command]
-fn list_dir(path: String) -> Result<Vec<DirEntry>, String> {
-    let entries = std::fs::read_dir(&path).map_err(|e| e.to_string())?;
+fn dir_entry(name: String, path: &std::path::Path) -> DirEntry {
+    // Metadata for display describes the link itself, like `ls -l`.
+    let md = std::fs::symlink_metadata(path).ok();
+    let is_link = md.as_ref().is_some_and(|m| m.file_type().is_symlink());
+    let link_target = if is_link {
+        std::fs::read_link(path)
+            .ok()
+            .map(|t| t.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    DirEntry {
+        name,
+        path: path.to_string_lossy().into_owned(),
+        // `is_dir` follows links so navigation treats symlinked dirs as dirs.
+        is_dir: path.is_dir(),
+        is_link,
+        link_target,
+        permissions: md.as_ref().map(permissions_string).unwrap_or_default(),
+        size: md.as_ref().map(|m| m.len()).unwrap_or(0),
+        owner: md.as_ref().map(owner_name).unwrap_or_default(),
+        mtime_ms: md.as_ref().map(mtime_ms).unwrap_or(0),
+    }
+}
+
+// `mode_t` differs across unixes (u32 on Linux, u16 on macOS) while
+// MetadataExt::mode() always returns u32, so normalize the libc constants.
+#[cfg(unix)]
+fn format_mode(mode: u32) -> String {
+    const S_IFMT: u32 = libc::S_IFMT as u32;
+    const S_IFDIR: u32 = libc::S_IFDIR as u32;
+    const S_IFLNK: u32 = libc::S_IFLNK as u32;
+    const S_IFSOCK: u32 = libc::S_IFSOCK as u32;
+    const S_IFIFO: u32 = libc::S_IFIFO as u32;
+    const S_IFBLK: u32 = libc::S_IFBLK as u32;
+    const S_IFCHR: u32 = libc::S_IFCHR as u32;
+    const S_IRUSR: u32 = libc::S_IRUSR as u32;
+    const S_IWUSR: u32 = libc::S_IWUSR as u32;
+    const S_IXUSR: u32 = libc::S_IXUSR as u32;
+    const S_IRGRP: u32 = libc::S_IRGRP as u32;
+    const S_IWGRP: u32 = libc::S_IWGRP as u32;
+    const S_IXGRP: u32 = libc::S_IXGRP as u32;
+    const S_IROTH: u32 = libc::S_IROTH as u32;
+    const S_IWOTH: u32 = libc::S_IWOTH as u32;
+    const S_IXOTH: u32 = libc::S_IXOTH as u32;
+    const S_ISUID: u32 = libc::S_ISUID as u32;
+    const S_ISGID: u32 = libc::S_ISGID as u32;
+    const S_ISVTX: u32 = libc::S_ISVTX as u32;
+
+    let mut s = String::with_capacity(10);
+    s.push(match mode & S_IFMT {
+        S_IFDIR => 'd',
+        S_IFLNK => 'l',
+        S_IFSOCK => 's',
+        S_IFIFO => 'p',
+        S_IFBLK => 'b',
+        S_IFCHR => 'c',
+        _ => '-',
+    });
+    for (r, w, x) in [
+        (S_IRUSR, S_IWUSR, S_IXUSR),
+        (S_IRGRP, S_IWGRP, S_IXGRP),
+        (S_IROTH, S_IWOTH, S_IXOTH),
+    ] {
+        s.push(if mode & r != 0 { 'r' } else { '-' });
+        s.push(if mode & w != 0 { 'w' } else { '-' });
+        s.push(if mode & x != 0 { 'x' } else { '-' });
+    }
+    if mode & S_ISUID != 0 {
+        s.replace_range(3..4, if mode & S_IXUSR != 0 { "s" } else { "S" });
+    }
+    if mode & S_ISGID != 0 {
+        s.replace_range(6..7, if mode & S_IXGRP != 0 { "s" } else { "S" });
+    }
+    if mode & S_ISVTX != 0 {
+        s.replace_range(9..10, if mode & S_IXOTH != 0 { "t" } else { "T" });
+    }
+    s
+}
+
+#[cfg(unix)]
+fn permissions_string(md: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format_mode(md.mode())
+}
+
+#[cfg(not(unix))]
+fn permissions_string(_md: &std::fs::Metadata) -> String {
+    String::new()
+}
+
+#[cfg(unix)]
+fn owner_name(md: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let uid = md.uid();
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = [0 as libc::c_char; 1024];
+        let mut result = std::ptr::null_mut();
+        if libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) == 0
+            && !result.is_null()
+            && !pwd.pw_name.is_null()
+        {
+            return std::ffi::CStr::from_ptr(pwd.pw_name)
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    uid.to_string()
+}
+
+#[cfg(not(unix))]
+fn owner_name(_md: &std::fs::Metadata) -> String {
+    String::new()
+}
+
+#[cfg(unix)]
+fn mtime_ms(md: &std::fs::Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    md.mtime().saturating_mul(1000)
+}
+
+#[cfg(not(unix))]
+fn mtime_ms(md: &std::fs::Metadata) -> i64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn dir_items(path: &std::path::Path) -> Result<Vec<DirEntry>, String> {
+    let entries = std::fs::read_dir(path).map_err(|e| e.to_string())?;
     let mut items = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with('.') {
-            items.push(DirEntry {
-                name,
-                path: entry.path().to_string_lossy().into_owned(),
-                is_dir: entry.path().is_dir(),
-            });
+            items.push(dir_entry(name, &entry.path()));
         }
     }
-    if let Some(parent) = std::path::Path::new(&path).parent() {
-        items.insert(
-            0,
-            DirEntry {
-                name: "..".to_string(),
-                path: parent.to_string_lossy().into_owned(),
-                is_dir: true,
-            },
-        );
+    if let Some(parent) = path.parent() {
+        items.insert(0, dir_entry("..".to_string(), parent));
     }
     Ok(items)
+}
+
+#[tauri::command]
+fn list_dir(path: String) -> Result<Vec<DirEntry>, String> {
+    dir_items(std::path::Path::new(&path))
+}
+
+// The tree shows at most four levels (indent depths 0..3) and at most
+// 200 entries per directory.
+const TREE_MAX_DEPTH: usize = 4;
+const TREE_MAX_CHILDREN: usize = 200;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TreeEntry {
+    #[serde(flatten)]
+    entry: DirEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Vec<TreeEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden_children: Option<usize>,
+}
+
+fn dir_item_count(path: &std::path::Path) -> usize {
+    std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn tree_entry(name: String, path: &std::path::Path, depth: usize) -> TreeEntry {
+    let entry = dir_entry(name, path);
+    // Symlinked dirs are not followed: they'd risk recursion loops.
+    let (children, hidden_children) = if entry.is_dir && !entry.is_link {
+        if depth + 1 >= TREE_MAX_DEPTH {
+            (None, Some(dir_item_count(path)))
+        } else {
+            match tree_children(path, depth + 1) {
+                Some((items, hidden)) => (Some(items), hidden),
+                None => (None, None),
+            }
+        }
+    } else {
+        (None, None)
+    };
+    TreeEntry {
+        entry,
+        children,
+        hidden_children,
+    }
+}
+
+fn tree_children(
+    path: &std::path::Path,
+    depth: usize,
+) -> Option<(Vec<TreeEntry>, Option<usize>)> {
+    let entries = std::fs::read_dir(path).ok()?;
+    // Sort before truncating so the kept 200 are the first 200 by name.
+    let mut names: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .filter(|(name, _)| !name.starts_with('.'))
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let total = names.len();
+    let items = names
+        .into_iter()
+        .take(TREE_MAX_CHILDREN)
+        .map(|(name, path)| tree_entry(name, &path, depth))
+        .collect();
+    Some((items, (total > TREE_MAX_CHILDREN).then(|| total - TREE_MAX_CHILDREN)))
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TreeRoot {
+    items: Vec<TreeEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hidden_children: Option<usize>,
+}
+
+#[tauri::command(async)]
+fn list_dir_tree(path: String) -> Result<TreeRoot, String> {
+    let root = std::path::Path::new(&path);
+    let mut items = Vec::new();
+    if let Some(parent) = root.parent() {
+        items.push(TreeEntry {
+            entry: dir_entry("..".to_string(), parent),
+            children: None,
+            hidden_children: None,
+        });
+    }
+    let (mut children, hidden_children) =
+        tree_children(root, 0).ok_or_else(|| format!("cannot read {path}"))?;
+    items.append(&mut children);
+    Ok(TreeRoot {
+        items,
+        hidden_children,
+    })
 }
 
 const LINE_INDEX_INTERVAL: usize = 128;
@@ -333,6 +562,21 @@ mod tests {
         assert_eq!(lines, vec!["a", "b", "", "c"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn formats_mode_strings() {
+        const S_IFREG: u32 = libc::S_IFREG as u32;
+        const S_IFDIR: u32 = libc::S_IFDIR as u32;
+        const S_IFLNK: u32 = libc::S_IFLNK as u32;
+        assert_eq!(format_mode(S_IFREG | 0o644), "-rw-r--r--");
+        assert_eq!(format_mode(S_IFDIR | 0o755), "drwxr-xr-x");
+        assert_eq!(format_mode(S_IFLNK | 0o777), "lrwxrwxrwx");
+        assert_eq!(format_mode(S_IFREG | 0o4755), "-rwsr-xr-x");
+        assert_eq!(format_mode(S_IFREG | 0o4644), "-rwSr--r--");
+        assert_eq!(format_mode(S_IFDIR | 0o1777), "drwxrwxrwt");
+        assert_eq!(format_mode(S_IFDIR | 0o2750), "drwxr-s---");
+    }
+
     #[test]
     fn rejects_binary_files() {
         let mut cursor = Cursor::new(vec![b'a', b'\n', 0xff]);
@@ -358,6 +602,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             current_dir,
             list_dir,
+            list_dir_tree,
             open_text_file,
             read_text_lines,
             close_text_file,
