@@ -185,9 +185,10 @@ fn list_dir(path: String) -> Result<Vec<DirEntry>, String> {
 }
 
 // The tree shows at most four levels (indent depths 0..3) and at most
-// 200 entries per directory.
+// 200 entries per directory. Named dirs are listed but never descended.
 const TREE_MAX_DEPTH: usize = 4;
 const TREE_MAX_CHILDREN: usize = 200;
+const TREE_SKIP_DIRS: [&str; 3] = [".git", ".jj", "node_modules"];
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -215,7 +216,7 @@ fn tree_entry(name: String, path: &std::path::Path, depth: usize) -> TreeEntry {
     let entry = dir_entry(name, path);
     // Symlinked dirs are not followed: they'd risk recursion loops.
     let (children, hidden_children) = if entry.is_dir && !entry.is_link {
-        if depth + 1 >= TREE_MAX_DEPTH {
+        if depth + 1 >= TREE_MAX_DEPTH || TREE_SKIP_DIRS.contains(&entry.name.as_str()) {
             (None, Some(dir_item_count(path)))
         } else {
             match tree_children(path, depth + 1) {
