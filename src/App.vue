@@ -46,6 +46,7 @@ import {
   type EditorSave,
 } from "./editor";
 import {
+  LOGGER_CLEAR,
   LOGGER_LINES,
   LOGGER_READY,
   LoggerModel,
@@ -828,6 +829,15 @@ onMounted(async () => {
       if (loggers.log(ev.tag, ev.lines)) pushLoggerLines(ev.tag);
     }
   });
+
+  unlistenEditor.push(
+    await listen<LoggerReady>(LOGGER_CLEAR, (e) => {
+      const tag = loggerTags.get(e.payload.label);
+      if (tag == null) return;
+      loggers.clear(tag);
+      pushLoggerLines(tag);
+    }),
+  );
 
   unlistenEditor.push(
     await listen<LoggerReady>(LOGGER_READY, async (e) => {

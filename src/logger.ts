@@ -52,6 +52,7 @@ export function lastLine(e: LoggerEntry): string {
 
 export const LOGGER_READY = "logger-ready";
 export const LOGGER_LINES = "logger-lines";
+export const LOGGER_CLEAR = "logger-clear";
 
 export interface LoggerReady {
   label: string;
