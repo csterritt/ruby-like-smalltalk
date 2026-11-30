@@ -10,6 +10,7 @@ import {
   displayName,
   flattenTree,
   formatMtime,
+  formatSize,
   sortTree,
   type DirEntry,
   type DirMode,
@@ -968,7 +969,7 @@ onUnmounted(() => {
             <div v-for="(row, i) in listRows" :key="i" class="dir-row">
               <template v-if="row.kind === 'entry'">
                 <span class="cell perms">{{ row.entry.permissions }}</span>
-                <span class="cell size">{{ row.entry.size }}</span>
+                <span class="cell size">{{ formatSize(row.entry.size) }}</span>
                 <span class="cell owner">{{ row.entry.owner }}</span>
                 <span class="cell mtime">{{ formatMtime(row.entry.mtimeMs) }}</span>
                 <span

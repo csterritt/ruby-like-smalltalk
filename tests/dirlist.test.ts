@@ -4,6 +4,7 @@ import {
   displayName,
   flattenTree,
   formatMtime,
+  formatSize,
   sortTree,
   type DirEntry,
   type TreeEntry,
@@ -35,6 +36,17 @@ test("displayName marks dirs and symlink targets", () => {
   expect(
     displayName(entry("l", { isLink: true, linkTarget: "/t" }))
   ).toBe("l -> /t");
+});
+
+test("formatSize uses decimal units with a blank unit for small sizes", () => {
+  expect(formatSize(0)).toBe("0 ");
+  expect(formatSize(999)).toBe("999 ");
+  expect(formatSize(1000)).toBe("1K");
+  expect(formatSize(999999)).toBe("999K");
+  expect(formatSize(1000000)).toBe("1M");
+  expect(formatSize(999999999)).toBe("999M");
+  expect(formatSize(1000000000)).toBe("1G");
+  expect(formatSize(2500)).toBe("2K");
 });
 
 test("flattenTree yields depth-first rows with two-level indent", () => {

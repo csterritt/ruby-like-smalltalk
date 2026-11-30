@@ -73,6 +73,19 @@ export function displayName(entry: DirEntry): string {
   return entry.isDir ? entry.name + "/" : entry.name;
 }
 
+const SIZE_UNITS = ["K", "M", "G", "T", "P", "E", "Z", "Y"];
+
+export function formatSize(size: number): string {
+  if (size < 1000) return `${size} `;
+  let scaled = size;
+  let unit = -1;
+  while (scaled >= 1000 && unit < SIZE_UNITS.length - 1) {
+    scaled /= 1000;
+    unit += 1;
+  }
+  return `${Math.floor(scaled)}${SIZE_UNITS[unit]}`;
+}
+
 const MONTHS = [
   "Jan",
   "Feb",
