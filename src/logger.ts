@@ -31,6 +31,13 @@ export class LoggerModel {
     return true;
   }
 
+  clear(tag: string): boolean {
+    const e = this.get(tag);
+    if (!e) return false;
+    e.lines.splice(0);
+    return true;
+  }
+
   remove(tag: string): boolean {
     const i = this.entries.findIndex((e) => e.tag === tag);
     if (i < 0) return false;

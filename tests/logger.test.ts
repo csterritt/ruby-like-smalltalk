@@ -79,6 +79,30 @@ describe("LoggerModel", () => {
     expect(m.entries.map((e: LoggerEntry) => e.tag)).toEqual([":b", ":c", ":a"]);
   });
 
+  test("clear empties lines, keeps entry and order; log appends after", () => {
+    const m = new LoggerModel();
+    m.open(":a");
+    m.open(":b");
+    m.log(":a", ["x", "y"]);
+    m.log(":b", ["keep"]);
+    const e = m.get(":a")!;
+    expect(m.clear(":a")).toBe(true);
+    expect(e.lines).toEqual([]);
+    expect(lastLine(e)).toBe("");
+    expect(m.entries.map((en: LoggerEntry) => en.tag)).toEqual([":a", ":b"]);
+    m.log(":a", ["after"]);
+    expect(e.lines).toEqual(["after"]);
+    expect(lastLine(e)).toBe("after");
+  });
+
+  test("clear returns false on unknown or removed tag", () => {
+    const m = new LoggerModel();
+    expect(m.clear(":nope")).toBe(false);
+    m.open(":a");
+    m.remove(":a");
+    expect(m.clear(":a")).toBe(false);
+  });
+
   test("lastLine is empty when there are no lines", () => {
     const m = new LoggerModel();
     expect(lastLine(m.open(":a"))).toBe("");

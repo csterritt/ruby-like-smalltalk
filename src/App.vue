@@ -102,6 +102,14 @@ function openLoggerCtx() {
   void openLogger(m.tag);
 }
 
+function clearLoggerCtx() {
+  const m = ctxMenu.value;
+  if (!m || m.kind !== "logger") return;
+  ctxMenu.value = null;
+  loggers.clear(m.tag);
+  pushLoggerLines(m.tag);
+}
+
 function removeLoggerCtx() {
   const m = ctxMenu.value;
   if (!m || m.kind !== "logger") return;
@@ -1023,6 +1031,7 @@ onUnmounted(() => {
       </template>
       <template v-else>
         <div class="menu-item" role="menuitem" @click="openLoggerCtx">Open</div>
+        <div class="menu-item" role="menuitem" @click="clearLoggerCtx">Clear</div>
         <div class="menu-item" role="menuitem" @click="removeLoggerCtx">Remove</div>
       </template>
     </div>
