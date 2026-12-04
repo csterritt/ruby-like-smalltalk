@@ -1,14 +1,30 @@
 use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub mod ruby;
+pub mod state_store;
 
 use ruby::{RubyEvent, Session, SessionConfig};
+use state_store::{SaveReport, StateStore, StateUpdate, StoredState};
 
 use tauri::{
     Emitter, Manager, PhysicalSize,
     menu::{MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
 };
+
+#[tauri::command]
+fn load_rls_state(store: tauri::State<StateStore>) -> StoredState {
+    store.load()
+}
+
+#[tauri::command]
+fn save_rls_state(
+    store: tauri::State<StateStore>,
+    state: StateUpdate,
+) -> Result<SaveReport, String> {
+    store.save(state)
+}
 
 #[tauri::command]
 fn current_dir() -> Result<String, String> {
@@ -285,15 +301,23 @@ fn list_dir_tree(path: String) -> Result<TreeRoot, String> {
 
 const LINE_INDEX_INTERVAL: usize = 128;
 
-struct IndexedFile {
-    reader: BufReader<std::fs::File>,
+#[derive(Default)]
+struct ScanState {
     offsets: Vec<u64>,
-    line_count: usize,
+    scanned_lines: usize,
+    final_line_count: Option<usize>,
+    error: Option<String>,
+}
+
+struct IndexedFile {
+    reader: Mutex<BufReader<std::fs::File>>,
+    scan: Arc<Mutex<ScanState>>,
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
 struct PagerState {
-    current: Option<(u64, IndexedFile)>,
+    current: Option<(u64, Arc<IndexedFile>)>,
     next_id: u64,
 }
 
@@ -301,7 +325,14 @@ struct PagerState {
 #[serde(rename_all = "camelCase")]
 struct OpenedFile {
     file_id: u64,
-    line_count: usize,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TextFileStatus {
+    scanned_lines: usize,
+    final_line_count: Option<usize>,
+    error: Option<String>,
 }
 
 fn read_error(error: std::io::Error) -> String {
@@ -322,13 +353,19 @@ fn trim_line_end(mut line: String) -> String {
     line
 }
 
-fn index_lines<R: BufRead>(reader: &mut R) -> Result<(Vec<u64>, usize), String> {
-    let mut offsets = Vec::new();
+fn scan_reader<R: BufRead>(
+    reader: &mut R,
+    scan: &Arc<Mutex<ScanState>>,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
     let mut byte_offset = 0_u64;
     let mut line_count = 0_usize;
     let mut line = String::new();
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let line_offset = byte_offset;
         line.clear();
         let bytes = reader.read_line(&mut line).map_err(read_error)?;
@@ -338,14 +375,42 @@ fn index_lines<R: BufRead>(reader: &mut R) -> Result<(Vec<u64>, usize), String> 
         if line.as_bytes().contains(&0) {
             return Err("Can't open a binary file".to_string());
         }
-        if line_count % LINE_INDEX_INTERVAL == 0 {
-            offsets.push(line_offset);
+
+        {
+            let mut state = scan
+                .lock()
+                .map_err(|_| "File scan state unavailable".to_string())?;
+            if line_count % LINE_INDEX_INTERVAL == 0 {
+                state.offsets.push(line_offset);
+            }
+            line_count += 1;
+            state.scanned_lines = line_count;
         }
-        line_count += 1;
         byte_offset += bytes as u64;
     }
 
-    Ok((offsets, line_count))
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let mut state = scan
+        .lock()
+        .map_err(|_| "File scan state unavailable".to_string())?;
+    state.final_line_count = Some(line_count);
+    Ok(true)
+}
+
+#[cfg(test)]
+fn index_lines<R: BufRead>(reader: &mut R) -> Result<(Vec<u64>, usize), String> {
+    let scan = Arc::new(Mutex::new(ScanState::default()));
+    let cancel = AtomicBool::new(false);
+    scan_reader(reader, &scan, &cancel)?;
+    let state = scan
+        .lock()
+        .map_err(|_| "File scan state unavailable".to_string())?;
+    Ok((
+        state.offsets.clone(),
+        state.final_line_count.unwrap_or(state.scanned_lines),
+    ))
 }
 
 fn read_indexed_lines<R: BufRead + Seek>(
@@ -400,20 +465,54 @@ fn read_indexed_lines<R: BufRead + Seek>(
     Ok(lines)
 }
 
-fn scan_file(path: &str) -> Result<IndexedFile, String> {
-    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    if metadata.is_dir() {
-        return Err("Can't open a directory".to_string());
+fn current_indexed(
+    state: &Mutex<PagerState>,
+    file_id: u64,
+) -> Result<Arc<IndexedFile>, String> {
+    let pager = state
+        .lock()
+        .map_err(|_| "File pager state unavailable".to_string())?;
+    let Some((current_id, indexed)) = pager.current.as_ref() else {
+        return Err("No file is open".to_string());
+    };
+    if *current_id != file_id {
+        return Err("File is no longer open".to_string());
+    }
+    Ok(Arc::clone(indexed))
+}
+
+fn read_open_lines(indexed: &IndexedFile, indices: &[usize]) -> Result<Vec<String>, String> {
+    if indices.is_empty() {
+        return Ok(Vec::new());
     }
 
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(file);
-    let (offsets, line_count) = index_lines(&mut reader)?;
-    Ok(IndexedFile {
-        reader,
-        offsets,
-        line_count,
-    })
+    let (offsets, line_count) = {
+        let scan = indexed
+            .scan
+            .lock()
+            .map_err(|_| "File scan state unavailable".to_string())?;
+        if let Some(error) = &scan.error {
+            return Err(error.clone());
+        }
+        let line_count = scan.final_line_count.unwrap_or(scan.scanned_lines);
+        if indices.iter().any(|&index| index >= line_count) {
+            if scan.final_line_count.is_some() {
+                return Err("Line index out of range".to_string());
+            }
+            return Err("Line is not indexed yet".to_string());
+        }
+        let max_checkpoint = indices.iter().max().copied().unwrap_or(0) / LINE_INDEX_INTERVAL;
+        if scan.offsets.len() <= max_checkpoint {
+            return Err("Line is not indexed yet".to_string());
+        }
+        (scan.offsets[..=max_checkpoint].to_vec(), line_count)
+    };
+
+    let mut reader = indexed
+        .reader
+        .lock()
+        .map_err(|_| "File reader unavailable".to_string())?;
+    read_indexed_lines(&mut *reader, &offsets, line_count, indices)
 }
 
 #[tauri::command(async)]
@@ -421,17 +520,62 @@ fn open_text_file(
     path: String,
     state: tauri::State<'_, Mutex<PagerState>>,
 ) -> Result<OpenedFile, String> {
-    let indexed = scan_file(&path)?;
-    let line_count = indexed.line_count;
+    let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if metadata.is_dir() {
+        return Err("Can't open a directory".to_string());
+    }
+    let scan_file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let read_file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+
+    let scan = Arc::new(Mutex::new(ScanState::default()));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let indexed = Arc::new(IndexedFile {
+        reader: Mutex::new(BufReader::new(read_file)),
+        scan: Arc::clone(&scan),
+        cancel: Arc::clone(&cancel),
+    });
+
     let mut pager = state
         .lock()
         .map_err(|_| "File pager state unavailable".to_string())?;
+    if let Some((_, previous)) = pager.current.take() {
+        previous.cancel.store(true, Ordering::Relaxed);
+    }
     pager.next_id += 1;
     let file_id = pager.next_id;
     pager.current = Some((file_id, indexed));
-    Ok(OpenedFile {
-        file_id,
-        line_count,
+    drop(pager);
+
+    let thread_scan = Arc::clone(&scan);
+    let thread_cancel = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        let mut scanning_reader = BufReader::new(scan_file);
+        if let Err(error) = scan_reader(&mut scanning_reader, &thread_scan, &thread_cancel) {
+            if !thread_cancel.load(Ordering::Relaxed) {
+                if let Ok(mut state) = thread_scan.lock() {
+                    state.error = Some(error);
+                }
+            }
+        }
+    });
+
+    Ok(OpenedFile { file_id })
+}
+
+#[tauri::command(async)]
+fn text_file_status(
+    file_id: u64,
+    state: tauri::State<'_, Mutex<PagerState>>,
+) -> Result<TextFileStatus, String> {
+    let indexed = current_indexed(state.inner(), file_id)?;
+    let scan = indexed
+        .scan
+        .lock()
+        .map_err(|_| "File scan state unavailable".to_string())?;
+    Ok(TextFileStatus {
+        scanned_lines: scan.scanned_lines,
+        final_line_count: scan.final_line_count,
+        error: scan.error.clone(),
     })
 }
 
@@ -441,21 +585,8 @@ fn read_text_lines(
     indices: Vec<usize>,
     state: tauri::State<'_, Mutex<PagerState>>,
 ) -> Result<Vec<String>, String> {
-    let mut pager = state
-        .lock()
-        .map_err(|_| "File pager state unavailable".to_string())?;
-    let Some((current_id, indexed)) = pager.current.as_mut() else {
-        return Err("No file is open".to_string());
-    };
-    if *current_id != file_id {
-        return Err("File is no longer open".to_string());
-    }
-    read_indexed_lines(
-        &mut indexed.reader,
-        &indexed.offsets,
-        indexed.line_count,
-        &indices,
-    )
+    let indexed = current_indexed(state.inner(), file_id)?;
+    read_open_lines(&indexed, &indices)
 }
 
 #[tauri::command(async)]
@@ -468,7 +599,9 @@ fn close_text_file(file_id: u64, state: tauri::State<'_, Mutex<PagerState>>) -> 
         .as_ref()
         .is_some_and(|(current_id, _)| *current_id == file_id)
     {
-        pager.current = None;
+        if let Some((_, indexed)) = pager.current.take() {
+            indexed.cancel.store(true, Ordering::Relaxed);
+        }
     }
     Ok(())
 }
@@ -530,13 +663,107 @@ fn ruby_status(host: tauri::State<'_, RubyHost>) -> RubyStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufReader, Cursor};
+    use std::io::{BufReader, Cursor, Read};
 
     fn read_lines(bytes: &[u8], indices: &[usize]) -> (usize, Vec<String>) {
         let mut cursor = BufReader::new(Cursor::new(bytes.to_vec()));
         let (offsets, line_count) = index_lines(&mut cursor).unwrap();
         let lines = read_indexed_lines(&mut cursor, &offsets, line_count, indices).unwrap();
         (line_count, lines)
+    }
+
+    struct GatedRead {
+        data: &'static [u8],
+        pos: usize,
+        gate_at: usize,
+        gate: Arc<AtomicBool>,
+    }
+
+    impl Read for GatedRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if buf.is_empty() || self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            while self.pos == self.gate_at && !self.gate.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn background_scan_publishes_progress_before_final_count() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let scan = Arc::new(Mutex::new(ScanState::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut input = BufReader::new(GatedRead {
+            data: b"first\nsecond\n",
+            pos: 0,
+            gate_at: b"first\n".len(),
+            gate: Arc::clone(&gate),
+        });
+        let thread_scan = Arc::clone(&scan);
+        let thread_cancel = Arc::clone(&cancel);
+        let handle =
+            std::thread::spawn(move || scan_reader(&mut input, &thread_scan, &thread_cancel));
+
+        for _ in 0..1000 {
+            if scan.lock().unwrap().scanned_lines == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        {
+            let state = scan.lock().unwrap();
+            assert_eq!(state.scanned_lines, 1);
+            assert_eq!(state.final_line_count, None);
+            assert_eq!(state.offsets, vec![0]);
+        }
+
+        gate.store(true, Ordering::Relaxed);
+        assert!(handle.join().unwrap().unwrap());
+        let state = scan.lock().unwrap();
+        assert_eq!(state.scanned_lines, 2);
+        assert_eq!(state.final_line_count, Some(2));
+    }
+
+    #[test]
+    fn reads_scanned_lines_before_final_count() {
+        let data = (0..200)
+            .map(|line| format!("{line:03}\n"))
+            .collect::<String>();
+        let path = std::env::temp_dir().join(format!(
+            "rls-pending-lines-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let indexed = IndexedFile {
+            reader: Mutex::new(BufReader::new(file)),
+            scan: Arc::new(Mutex::new(ScanState {
+                offsets: vec![0, 512],
+                scanned_lines: 130,
+                final_line_count: None,
+                error: None,
+            })),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert_eq!(
+            read_open_lines(&indexed, &[0, 128, 129]).unwrap(),
+            vec!["000", "128", "129"]
+        );
+        assert_eq!(
+            read_open_lines(&indexed, &[130]).unwrap_err(),
+            "Line is not indexed yet"
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -598,13 +825,17 @@ mod tests {
 pub fn run() {
     tauri::Builder::default()
         .manage(Mutex::new(PagerState::default()))
+        .manage(StateStore::at_startup())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
             current_dir,
+            load_rls_state,
+            save_rls_state,
             list_dir,
             list_dir_tree,
             open_text_file,
+            text_file_status,
             read_text_lines,
             close_text_file,
             ruby_check,

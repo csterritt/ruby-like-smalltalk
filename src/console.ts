@@ -399,6 +399,10 @@ export class ConsoleModel {
     }
   }
 
+  notify(tone: "info" | "warn", text: string) {
+    this.pushItem({ kind: "notice", tone, text });
+  }
+
   async restore(entry: PaneEntry): Promise<void> {
     if (!entry.code) {
       this.pushItem({
@@ -414,6 +418,21 @@ export class ConsoleModel {
 
   private hidden = new Set<string>();
 
+  private panesObserver:
+    | ((panes: Panes, removal?: { area: keyof Panes; name: string }) => void)
+    | null = null;
+
+  setPanesObserver(
+    observer: (panes: Panes, removal?: { area: keyof Panes; name: string }) => void,
+  ) {
+    this.panesObserver = observer;
+  }
+
+  private updatePanes(panes: Panes, removal?: { area: keyof Panes; name: string }) {
+    this.state.panes = panes;
+    this.panesObserver?.(panes, removal);
+  }
+
   private filterHidden(snap: Snapshot) {
     for (const area of ["locals", "ivars"] as const) {
       snap[area] = snap[area].filter((e) => {
@@ -427,10 +446,13 @@ export class ConsoleModel {
 
   private removeEntry(area: keyof Panes, name: string) {
     const st = this.state;
-    st.panes = {
-      ...st.panes,
-      [area]: st.panes[area].filter((e) => e.name !== name),
-    };
+    this.updatePanes(
+      {
+        ...st.panes,
+        [area]: st.panes[area].filter((e) => e.name !== name),
+      },
+      { area, name },
+    );
   }
 
   async remove(area: keyof Panes, entry: PaneEntry): Promise<void> {
@@ -509,7 +531,7 @@ export class ConsoleModel {
       case "started": {
         st.version = ev.version;
         if (ev.generation > 1) {
-          st.panes = staleAll(st.panes);
+          this.updatePanes(staleAll(st.panes));
           this.hidden.clear();
         }
         if (st.mode !== "busy") this.setMode("idle");
@@ -536,7 +558,7 @@ export class ConsoleModel {
         this.clearStillTimer();
         if (ev.snapshot) {
           this.filterHidden(ev.snapshot);
-          st.panes = mergePanes(st.panes, ev.snapshot);
+          this.updatePanes(mergePanes(st.panes, ev.snapshot));
         }
         switch (ev.status) {
           case "ok":
@@ -569,7 +591,7 @@ export class ConsoleModel {
               tone: "warn",
               text: "Ruby didn't stop on Ctrl-C, so it was killed. A fresh session is starting; earlier definitions are gone.",
             });
-            st.panes = staleAll(st.panes);
+            this.updatePanes(staleAll(st.panes));
             this.hidden.clear();
             this.setMode("starting");
             break;
@@ -585,7 +607,7 @@ export class ConsoleModel {
               tone: "warn",
               text: `Ruby exited (${how}). A fresh session is starting; earlier definitions are gone.`,
             });
-            st.panes = staleAll(st.panes);
+            this.updatePanes(staleAll(st.panes));
             this.hidden.clear();
             this.setMode("starting");
             break;

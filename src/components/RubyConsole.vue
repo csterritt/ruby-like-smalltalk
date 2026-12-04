@@ -22,6 +22,11 @@ import {
   type SubmitResult,
 } from "../console";
 import type { PaneEntry, Panes } from "../snapshot";
+import {
+  mergePersistedState,
+  StatePersistence,
+  type StoredState,
+} from "../statePersistence";
 
 const props = defineProps<{ suspended: boolean }>();
 const emit = defineEmits<{ panes: [Panes]; "edit-lines": [string] }>();
@@ -35,6 +40,12 @@ const backend: Backend = {
 
 const state = reactive(initialState());
 const model = new ConsoleModel(backend, state);
+
+const persistence = new StatePersistence(
+  (update) => invoke("save_rls_state", { state: update }),
+  (text) => model.notify("warn", text),
+);
+model.setPanesObserver((panes, removal) => persistence.observe(panes, removal));
 
 watch(
   () => state.panes,
@@ -173,7 +184,9 @@ let rafId = 0;
 function pump() {
   rafId = 0;
   const batch = queue.splice(0, queue.length);
-  for (const ev of batch) model.onEvent(ev);
+  for (const ev of batch) {
+    model.onEvent(ev);
+  }
 }
 
 onMounted(async () => {
@@ -185,6 +198,17 @@ onMounted(async () => {
     queue.push(e.payload);
     if (!rafId) rafId = requestAnimationFrame(pump);
   });
+  try {
+    const stored = await invoke<StoredState>("load_rls_state");
+    state.panes = mergePersistedState(state.panes, stored);
+    persistence.observe(state.panes);
+    for (const warning of stored.warnings) {
+      model.notify("warn", `State archive warning: ${warning}`);
+    }
+  } catch (error) {
+    model.notify("warn", `Could not load workspace state: ${String(error)}`);
+  }
+
   const status = await invoke<{ ready: boolean; version?: string; error?: string }>(
     "ruby_status",
   );

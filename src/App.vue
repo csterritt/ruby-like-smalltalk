@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -17,6 +17,12 @@ import {
   type DirRow,
   type TreeRoot,
 } from "./dirlist";
+import {
+  lineNumberLabel,
+  lineNumberWidth,
+  realLineCount,
+  type FileScanView,
+} from "./fileScan";
 import {
   clampPos,
   isPaged,
@@ -290,10 +296,27 @@ const colWidths = ref<number[]>([]);
 const columnGap = ref(0);
 
 type FileDisplaySeg =
-  | { kind: "rows"; row: number; rows: number; lines: { index: number; text: string }[] }
+  | {
+      kind: "rows";
+      row: number;
+      rows: number;
+      lines: { index: number; text: string; numberLabel: string }[];
+    }
   | { kind: "bar"; id: "top" | "bottom" };
 
-const fileView = ref<{ path: string; fileId: number; lineCount: number } | null>(null);
+interface FileViewState extends FileScanView {
+  path: string;
+  fileId: number;
+  scanError: string | null;
+}
+
+interface TextFileStatus {
+  scannedLines: number;
+  finalLineCount: number | null;
+  error: string | null;
+}
+
+const fileView = ref<FileViewState | null>(null);
 const fileOverlay = ref<HTMLElement | null>(null);
 const filePos = ref<Pos>({ line: 0, row: 0 });
 const paneRows = ref(0);
@@ -301,7 +324,9 @@ const fileRowH = ref(0);
 const filePaged = ref(false);
 const fileSegs = ref<FileDisplaySeg[]>([]);
 const lineWrap = ref(false);
-const lineDigits = computed(() => String(fileView.value?.lineCount ?? 1).length);
+const lineDigits = computed(() =>
+  fileView.value ? lineNumberWidth(fileView.value) : 1
+);
 const lineTexts = new Map<number, string>();
 const lineHeights = new Map<number, number>();
 const BAR_TEXT = "● ".repeat(1000);
@@ -309,6 +334,7 @@ let fileRowsRequest = 0;
 let wheelLines = 0;
 let wheelSteps = 0;
 let fileOpChain: Promise<void> = Promise.resolve();
+let fileStatusTimer: ReturnType<typeof setTimeout> | null = null;
 
 function queueFileOp(op: () => Promise<void>) {
   fileOpChain = fileOpChain.then(op).catch((error) => {
@@ -316,9 +342,14 @@ function queueFileOp(op: () => Promise<void>) {
   });
 }
 
-function fileGeom(view: { lineCount: number }): Geom {
+watch(lineDigits, () => {
+  lineHeights.clear();
+  if (fileView.value) queueFileOp(() => renderFile());
+});
+
+function fileGeom(view: FileScanView): Geom {
   return {
-    L: view.lineCount,
+    L: realLineCount(view),
     N: paneRows.value,
     height: (line: number) => {
       if (!lineWrap.value) return 1;
@@ -331,8 +362,8 @@ function fileGeom(view: { lineCount: number }): Geom {
 
 // Line indices the pager may touch: bounded walks from the start, the
 // end, and the current position.
-function fileWindow(view: { lineCount: number }): number[] {
-  const L = view.lineCount;
+function fileWindow(view: FileScanView): number[] {
+  const L = realLineCount(view);
   const N = paneRows.value;
   const p = filePos.value.line;
   const indices: number[] = [];
@@ -365,7 +396,7 @@ function measureLineHeights(indices: number[]) {
   host.style.top = "0";
   host.style.left = "0";
   host.style.width = `${width}px`;
-  const digits = String(fileView.value?.lineCount ?? 0).length;
+  const digits = lineDigits.value;
   try {
     for (const i of indices) {
       const row = document.createElement("div");
@@ -392,8 +423,9 @@ function measureLineHeights(indices: number[]) {
   }
 }
 
-async function ensureLines(view: { fileId: number; lineCount: number }, indices: number[]) {
-  const want = [...new Set(indices)].filter((i) => i >= 0 && i < view.lineCount);
+async function ensureLines(view: FileViewState, indices: number[]) {
+  const count = realLineCount(view);
+  const want = [...new Set(indices)].filter((i) => i >= 0 && i < count);
   const needText = want.filter((i) => !lineTexts.has(i)).sort((a, b) => a - b);
   if (needText.length > 0) {
     const lines = await invoke<string[]>("read_text_lines", {
@@ -411,7 +443,8 @@ async function ensureLines(view: { fileId: number; lineCount: number }, indices:
 async function renderFile() {
   const view = fileView.value;
   const request = ++fileRowsRequest;
-  if (!view || view.lineCount <= 0 || paneRows.value <= 0) {
+  const count = view ? realLineCount(view) : 0;
+  if (!view || view.scanError || count <= 0 || paneRows.value <= 0) {
     fileSegs.value = [];
     filePaged.value = false;
     return;
@@ -423,7 +456,7 @@ async function renderFile() {
     filePos.value = clampPos(g, filePos.value);
     const paged = isPaged(g);
     if (!paged) {
-      await ensureLines(view, Array.from({ length: view.lineCount }, (_, i) => i));
+      await ensureLines(view, Array.from({ length: count }, (_, i) => i));
       if (request !== fileRowsRequest || fileView.value?.fileId !== view.fileId) return;
     }
     filePaged.value = paged;
@@ -437,6 +470,7 @@ async function renderFile() {
             lines: runLines(g, seg).map((i) => ({
               index: i,
               text: lineTexts.get(i) ?? "",
+              numberLabel: lineNumberLabel(view, i),
             })),
           }
     );
@@ -450,7 +484,7 @@ async function renderFile() {
 function navigate(step: (g: Geom, p: Pos) => Pos) {
   queueFileOp(async () => {
     const view = fileView.value;
-    if (!view || view.lineCount <= 0 || paneRows.value <= 0) return;
+    if (!view || realLineCount(view) <= 0 || paneRows.value <= 0) return;
     await ensureLines(view, fileWindow(view));
     if (fileView.value?.fileId !== view.fileId) return;
     const g = fileGeom(view);
@@ -472,18 +506,73 @@ function toggleLineWrap() {
   });
 }
 
+function clearFileStatusPoll() {
+  if (fileStatusTimer !== null) {
+    clearTimeout(fileStatusTimer);
+    fileStatusTimer = null;
+  }
+}
+
+function scheduleFileStatusPoll(fileId: number, delay = 100) {
+  clearFileStatusPoll();
+  fileStatusTimer = setTimeout(() => {
+    fileStatusTimer = null;
+    void pollFileStatus(fileId);
+  }, delay);
+}
+
+async function pollFileStatus(fileId: number) {
+  const view = fileView.value;
+  if (!view || view.fileId !== fileId) return;
+  try {
+    const status = await invoke<TextFileStatus>("text_file_status", { fileId });
+    const current = fileView.value;
+    if (!current || current.fileId !== fileId) return;
+    const updated: FileViewState = {
+      ...current,
+      scannedLines: status.scannedLines,
+      lineCount: status.finalLineCount,
+      scanError: status.error,
+    };
+    const changed =
+      updated.scannedLines !== current.scannedLines ||
+      updated.lineCount !== current.lineCount ||
+      updated.scanError !== current.scanError;
+    if (changed) {
+      fileView.value = updated;
+      queueFileOp(() => renderFile());
+    }
+    if (updated.lineCount === null && updated.scanError === null) {
+      scheduleFileStatusPoll(fileId);
+    }
+  } catch (error) {
+    const current = fileView.value;
+    if (!current || current.fileId !== fileId) return;
+    fileView.value = { ...current, scanError: String(error) };
+    queueFileOp(() => renderFile());
+  }
+}
+
 async function openFile(path: string) {
-  const opened = await invoke<{ fileId: number; lineCount: number }>("open_text_file", { path });
+  const opened = await invoke<{ fileId: number }>("open_text_file", { path });
+  clearFileStatusPoll();
   fileRowsRequest++;
   fileSegs.value = [];
   filePaged.value = false;
-  fileView.value = { path, ...opened };
+  fileView.value = {
+    path,
+    fileId: opened.fileId,
+    lineCount: null,
+    scannedLines: 0,
+    scanError: null,
+  };
   filePos.value = { line: 0, row: 0 };
   wheelLines = 0;
   wheelSteps = 0;
   lineTexts.clear();
   lineHeights.clear();
   closeDir();
+  scheduleFileStatusPoll(opened.fileId, 0);
   await nextTick();
   await document.fonts.ready;
   computeFileRows();
@@ -510,6 +599,7 @@ function computeFileRows() {
 
 function closeFile() {
   const view = fileView.value;
+  clearFileStatusPoll();
   fileRowsRequest++;
   fileSegs.value = [];
   filePaged.value = false;
@@ -997,7 +1087,8 @@ onUnmounted(() => {
           @wheel="onFileWheel"
         >
           <div ref="rowMeasure" class="file-row row-measure" aria-hidden="true">{{ " " }}</div>
-          <div v-if="fileView.lineCount === 0" class="dir-message">(empty)</div>
+          <div v-if="fileView.scanError" class="dir-message">{{ fileView.scanError }}</div>
+          <div v-else-if="fileView.lineCount === 0" class="dir-message">(empty)</div>
           <div v-else class="file-content">
             <template
               v-for="(seg, si) in fileSegs"
@@ -1017,7 +1108,7 @@ onUnmounted(() => {
                     <div
                       class="line-num"
                       :style="{ width: `${lineDigits}ch` }"
-                    >{{ line.index + 1 }}</div>
+                    >{{ line.numberLabel }}</div>
                     <div class="file-row line-text">{{ line.text || " " }}</div>
                   </div>
                 </div>
