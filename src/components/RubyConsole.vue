@@ -315,6 +315,7 @@ defineExpose({
   focus,
   restore: (e: PaneEntry) => model.restore(e),
   remove: (area: keyof Panes, e: PaneEntry) => model.remove(area, e),
+  notify: (tone: "info" | "warn", text: string) => model.notify(tone, text),
   submit: (code: string) => model.submit(code),
   insert: (text: string) => insertText(text),
 });

@@ -630,6 +630,7 @@ const consoleRef = ref<{
   focus(): void;
   restore(e: PaneEntry): Promise<void>;
   remove(area: keyof Panes, e: PaneEntry): Promise<void>;
+  notify(tone: "info" | "warn", text: string): void;
   submit(code: string): Promise<SubmitResult>;
   insert(text: string): Promise<SubmitResult>;
 } | null>(null);
@@ -782,6 +783,15 @@ async function chooseDirectory() {
     }
   } catch (e) {
     console.error("open directory failed:", e);
+  }
+}
+
+async function restartRuby() {
+  menuOpen.value = false;
+  try {
+    await invoke("ruby_restart");
+  } catch (e) {
+    consoleRef.value?.notify("warn", `Could not restart Ruby: ${String(e)}`);
   }
 }
 
@@ -1023,6 +1033,9 @@ onUnmounted(() => {
         <div v-if="menuOpen" ref="menuEl" class="dir-menu">
           <div class="menu-item" role="menuitem" @click="chooseDirectory">
             Open...
+          </div>
+          <div class="menu-item" role="menuitem" @click="restartRuby">
+            Restart Ruby
           </div>
           <div class="menu-item" role="menuitem" @click="toggleLineWrap">
             Line wrap is {{ lineWrap ? "on" : "off" }}

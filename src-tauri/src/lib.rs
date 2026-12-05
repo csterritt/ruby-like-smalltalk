@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 pub mod ruby;
 pub mod state_store;
 
-use ruby::{RubyEvent, Session, SessionConfig};
+use ruby::{RubyEvent, Session, SessionConfig, Stream};
 use state_store::{SaveReport, StateStore, StateUpdate, StoredState};
 
 use tauri::{
@@ -635,6 +635,16 @@ fn ruby_interrupt(host: tauri::State<'_, RubyHost>) -> Result<String, String> {
     Ok(session.as_ref().map_err(Clone::clone)?.interrupt().to_string())
 }
 
+fn restart_ruby(host: &RubyHost) -> Result<(), String> {
+    let session = host.session.lock().map_err(|_| "ruby state unavailable")?;
+    session.as_ref().map_err(Clone::clone)?.kill()
+}
+
+#[tauri::command(async)]
+fn ruby_restart(host: tauri::State<'_, RubyHost>) -> Result<(), String> {
+    restart_ruby(&host)
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RubyStatus {
@@ -821,6 +831,20 @@ mod tests {
     }
 }
 
+fn submenu_position<R: tauri::Runtime>(
+    menu: &tauri::menu::Menu<R>,
+    label: &str,
+) -> tauri::Result<Option<usize>> {
+    for (index, item) in menu.items()?.iter().enumerate() {
+        if let MenuItemKind::Submenu(submenu) = item {
+            if submenu.text()? == label {
+                return Ok(Some(index));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -842,6 +866,7 @@ pub fn run() {
             ruby_eval,
             ruby_stdin,
             ruby_interrupt,
+            ruby_restart,
             ruby_status
         ])
         .on_window_event(|window, event| {
@@ -852,11 +877,27 @@ pub fn run() {
         .on_menu_event(|app, event| {
             if event.id() == "open" {
                 let _ = app.emit("menu-open", ());
+            } else if event.id() == "restart-ruby" {
+                let result = app
+                    .try_state::<RubyHost>()
+                    .ok_or_else(|| "ruby state unavailable".to_string())
+                    .and_then(|host| restart_ruby(&host));
+                if let Err(error) = result {
+                    let _ = app.emit(
+                        "ruby-event",
+                        RubyEvent::Output {
+                            stream: Stream::Stderr,
+                            text: format!("rls: restart ruby failed: {error}\n"),
+                        },
+                    );
+                }
             }
         })
         .setup(|app| {
             let menu = tauri::menu::Menu::default(app.handle())?;
             let open_item = MenuItem::with_id(app, "open", "Open...", true, Some("CmdOrCtrl+O"))?;
+            let restart_ruby_item =
+                MenuItem::with_id(app, "restart-ruby", "Restart Ruby", true, None::<&str>)?;
             let mut file_menu = None;
             for item in menu.items()? {
                 if let MenuItemKind::Submenu(s) = item {
@@ -872,6 +913,16 @@ pub fn run() {
             } else {
                 menu.insert(&Submenu::with_items(app, "File", true, &[&open_item])?, 0)?;
             }
+            if submenu_position(&menu, "View")?.is_none() {
+                let fullscreen = PredefinedMenuItem::fullscreen(app, None)?;
+                let view_menu = Submenu::with_items(app, "View", true, &[&fullscreen])?;
+                let position = submenu_position(&menu, "Window")?
+                    .unwrap_or(menu.items()?.len());
+                menu.insert(&view_menu, position)?;
+            }
+            let ruby_menu = Submenu::with_items(app, "Ruby", true, &[&restart_ruby_item])?;
+            let position = submenu_position(&menu, "View")?.unwrap_or(menu.items()?.len());
+            menu.insert(&ruby_menu, position)?;
             app.set_menu(menu)?;
 
             let window = app

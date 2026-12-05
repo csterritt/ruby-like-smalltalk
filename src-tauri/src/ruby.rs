@@ -671,6 +671,25 @@ impl Session {
             .map_err(|e| format!("stdin write: {e}"))
     }
 
+    pub fn kill(&self) -> Result<(), String> {
+        let st = self.inner.state.lock().unwrap();
+        if st.dead {
+            return Err("ruby is not running".to_string());
+        }
+        let pid = st
+            .pid
+            .filter(|p| *p > 0 && *p <= i32::MAX as u32)
+            .ok_or_else(|| "ruby is not running".to_string())? as i32;
+        let rc = unsafe { libc::kill(-pid, libc::SIGKILL) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("kill ruby process group {pid}: {err}"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn interrupt(&self) -> &'static str {
         let mut st = self.inner.state.lock().unwrap();
         let Some(id) = st.pending_eval else {

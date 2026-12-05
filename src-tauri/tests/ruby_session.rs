@@ -777,6 +777,40 @@ fn e17_self_kill_restarts() {
 }
 
 #[test]
+fn e25_restart_command_kills_and_restarts() {
+    let mut scn = Scn::new(
+        "E25",
+        "S10",
+        "restart command kills and restarts ruby",
+        "pending eval exits with signal 9, crash restart, fresh state",
+    );
+    let v = scn.eval_value("x = 41");
+    scn.expect_eq(v, Some("41".to_string()), "x = 41");
+    let id = scn.eval_id("loop {}");
+    std::thread::sleep(Duration::from_millis(200));
+    scn.record("restart", "kill ruby".to_string());
+    let result = scn.rig().session.kill();
+    scn.check(result.is_ok(), format!("kill failed: {result:?}"));
+    scn.drain(
+        |ev| is_started(ev) && ev.get("generation").and_then(|v| v.as_u64()) == Some(2),
+        Duration::from_secs(3),
+    );
+    let res = scn.first_result(id).unwrap_or_default();
+    scn.expect_eq(status_of(&res), Some("exited".to_string()), "status");
+    scn.expect_eq(res.get("signal").and_then(|v| v.as_i64()), Some(9), "signal");
+    let crash = scn.events_where(|ev| {
+        ev.get("type").and_then(|t| t.as_str()) == Some("exited")
+            && ev.get("reason").and_then(|v| v.as_str()) == Some("crash")
+    });
+    scn.check(!crash.is_empty(), "no exited/crash event".to_string());
+    let ev = scn.eval_and_wait("x").unwrap_or_default();
+    scn.expect_eq(field_str(&ev, "class"), Some("NameError".to_string()), "x after restart");
+    let v = scn.eval_value("1 + 1");
+    scn.expect_eq(v, Some("2".to_string()), "1 + 1");
+    scn.finish();
+}
+
+#[test]
 fn e18_inspect_raises() {
     let mut scn = Scn::new("E18", "S5", "inspect failure is tolerated", "value mentions inspect raised");
     let v = scn.eval_value("o = Object.new; def o.inspect = raise(\"nope\"); o");
