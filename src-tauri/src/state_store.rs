@@ -42,6 +42,28 @@ pub struct SaveReport {
     pub warnings: Vec<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HistoryVersion {
+    pub version: u64,
+    pub code: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HistoryItem {
+    pub name: String,
+    pub versions: Vec<HistoryVersion>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StateHistory {
+    pub requires: Vec<HistoryVersion>,
+    pub classes: Vec<HistoryItem>,
+    pub methods: Vec<HistoryItem>,
+    pub warnings: Vec<String>,
+    pub has_history: bool,
+}
+
 #[derive(Clone, Debug)]
 struct TarEntry {
     name: String,
@@ -81,6 +103,15 @@ impl StateStore {
     pub fn save(&self, update: StateUpdate) -> Result<SaveReport, String> {
         let _guard = self.lock.lock().unwrap();
         save_state_update(&self.state_dir, &update)
+    }
+
+    pub fn history(&self) -> StateHistory {
+        let _guard = self.lock.lock().unwrap();
+        load_history(&self.state_dir)
+    }
+
+    pub fn has_history(&self) -> bool {
+        self.history().has_history
     }
 }
 
@@ -352,6 +383,109 @@ pub fn load_state(state_dir: &Path) -> StoredState {
     state
 }
 
+fn sorted_versions(map: HashMap<u64, String>) -> Vec<HistoryVersion> {
+    let mut versions = map
+        .into_iter()
+        .map(|(version, code)| HistoryVersion { version, code })
+        .collect::<Vec<_>>();
+    versions.sort_by(|a, b| b.version.cmp(&a.version));
+    versions
+}
+
+fn insert_history_version(
+    versions: &mut HashMap<u64, String>,
+    entry_name: &str,
+    version: u64,
+    code: String,
+    warnings: &mut Vec<String>,
+) {
+    if versions.insert(version, code).is_some() {
+        warnings.push(format!(
+            "Duplicate version {version} of {entry_name}; using the later tar entry"
+        ));
+    }
+}
+
+fn sorted_history_items(items: HashMap<String, HashMap<u64, String>>) -> Vec<HistoryItem> {
+    let mut items = items
+        .into_iter()
+        .map(|(name, versions)| HistoryItem {
+            name,
+            versions: sorted_versions(versions),
+        })
+        .collect::<Vec<_>>();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
+pub fn load_history(state_dir: &Path) -> StateHistory {
+    let path = tar_path(state_dir);
+    let (entries, read_error) = read_tar_entries(&path);
+    let mut warnings = Vec::new();
+    let mut requires = HashMap::new();
+    let mut classes: HashMap<String, HashMap<u64, String>> = HashMap::new();
+    let mut methods: HashMap<String, HashMap<u64, String>> = HashMap::new();
+
+    for entry in &entries {
+        let Some((key, version)) = parse_state_filename(&entry.name) else {
+            warnings.push(format!("Ignoring unrecognized state entry {}", entry.name));
+            continue;
+        };
+        if key != StateKey::Requires && entry.data.is_empty() {
+            // Zero-byte definition entries are deletion tombstones, not importable source.
+            continue;
+        }
+        let description = format!("history entry {}", entry.name);
+        let Some(code) = decode_utf8(&entry.data, &description, &mut warnings) else {
+            continue;
+        };
+        match key {
+            StateKey::Requires => {
+                insert_history_version(&mut requires, &entry.name, version, code, &mut warnings)
+            }
+            StateKey::Class(name) => insert_history_version(
+                classes.entry(name).or_default(),
+                &entry.name,
+                version,
+                code,
+                &mut warnings,
+            ),
+            StateKey::Func(name) => insert_history_version(
+                methods.entry(name).or_default(),
+                &entry.name,
+                version,
+                code,
+                &mut warnings,
+            ),
+        }
+    }
+
+    if state_dir.exists() && !state_dir.is_dir() {
+        warnings.insert(
+            0,
+            format!(
+                "State path {} exists but is not a directory",
+                state_dir.display()
+            ),
+        );
+    }
+    if let Some(error) = read_error {
+        warnings.insert(0, format!("State archive is damaged: {error}"));
+    }
+
+    let requires = sorted_versions(requires);
+    let classes = sorted_history_items(classes);
+    let methods = sorted_history_items(methods);
+    let has_history = !requires.is_empty() || !classes.is_empty() || !methods.is_empty();
+    StateHistory {
+        requires,
+        classes,
+        methods,
+        warnings,
+        has_history,
+    }
+}
+
 fn next_version(latest: &HashMap<StateKey, (u64, Vec<u8>)>, key: &StateKey) -> Result<u64, String> {
     match latest.get(key) {
         None => Ok(1),
@@ -536,6 +670,17 @@ mod tests {
         .unwrap();
         assert_eq!(update.deleted_classes, vec!["Foo"]);
         assert_eq!(update.deleted_methods, vec!["bar"]);
+    }
+
+    #[test]
+    fn state_history_serializes_has_history_as_camel_case() {
+        let value = serde_json::to_value(StateHistory {
+            has_history: true,
+            ..StateHistory::default()
+        })
+        .unwrap();
+        assert_eq!(value.get("hasHistory").and_then(|v| v.as_bool()), Some(true));
+        assert!(value.get("has_history").is_none());
     }
 
     #[test]
@@ -781,6 +926,113 @@ mod tests {
         );
         let state = load_state(&dir);
         assert_eq!(state.methods, vec![definition("bar", "def bar\n  2\nend")]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn history_lists_versions_descending_and_omits_tombstones() {
+        let dir = fresh_dir();
+        write_tar_entries(
+            &tar_path(&dir),
+            &[
+                entry("requires;1", "require \"json\"\n"),
+                entry("requires;2", "require \"set\"\nrequire \"json\"\n"),
+                entry("Foo;class;1", "class Foo\nend"),
+                entry("Foo;class;3", "class Foo\n  def c\n  end\nend"),
+                entry("Foo;class;2", "class Foo\n  def b\n  end\nend"),
+                entry("bar;func;1", "def bar\n  1\nend"),
+                entry("bar;func;2", ""),
+            ],
+        )
+        .unwrap();
+
+        let history = load_history(&dir);
+        assert!(history.has_history);
+        assert_eq!(
+            history
+                .requires
+                .iter()
+                .map(|v| v.version)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        assert_eq!(
+            history.requires[0].code,
+            "require \"set\"\nrequire \"json\"\n"
+        );
+        assert_eq!(history.classes.len(), 1);
+        assert_eq!(history.classes[0].name, "Foo");
+        assert_eq!(
+            history.classes[0]
+                .versions
+                .iter()
+                .map(|v| v.version)
+                .collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        assert_eq!(history.methods.len(), 1);
+        assert_eq!(
+            history.methods[0]
+                .versions
+                .iter()
+                .map(|v| v.version)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_tombstones_do_not_count_as_browsable_history() {
+        let dir = fresh_dir();
+        write_tar_entries(&tar_path(&dir), &[entry("Foo;class;1", "")]).unwrap();
+        let history = load_history(&dir);
+        assert!(!history.has_history);
+        assert_eq!(history.classes, Vec::<HistoryItem>::new());
+        let missing_dir = fresh_dir();
+        let missing = load_history(&missing_dir);
+        assert!(!missing.has_history);
+        let _ = fs::remove_dir_all(missing_dir);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn damaged_archive_is_not_browsable_history() {
+        let dir = fresh_dir();
+        fs::write(tar_path(&dir), b"this is not a tar archive").unwrap();
+        let history = load_history(&dir);
+        assert!(!history.has_history);
+        assert!(!history.warnings.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_history_versions_use_the_later_tar_entry_and_warn() {
+        let dir = fresh_dir();
+        write_tar_entries(
+            &tar_path(&dir),
+            &[
+                entry("bar;func;1", "def bar
+  1
+end"),
+                entry("bar;func;1", "def bar
+  replacement
+end"),
+            ],
+        )
+        .unwrap();
+        let history = load_history(&dir);
+        assert_eq!(history.methods.len(), 1);
+        assert_eq!(history.methods[0].versions.len(), 1);
+        assert_eq!(history.methods[0].versions[0].code, "def bar
+  replacement
+end");
+        assert!(
+            history
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Duplicate version 1"))
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

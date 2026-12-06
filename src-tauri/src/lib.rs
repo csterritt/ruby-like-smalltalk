@@ -6,24 +6,60 @@ pub mod ruby;
 pub mod state_store;
 
 use ruby::{RubyEvent, Session, SessionConfig, Stream};
-use state_store::{SaveReport, StateStore, StateUpdate, StoredState};
+use state_store::{SaveReport, StateHistory, StateStore, StateUpdate, StoredState};
 
 use tauri::{
     Emitter, Manager, PhysicalSize,
     menu::{MenuItem, MenuItemKind, PredefinedMenuItem, Submenu},
 };
 
+#[derive(Default)]
+struct HistoryMenuState {
+    item: Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+fn set_history_menu_enabled(history_menu: &HistoryMenuState, enabled: bool) {
+    let item = history_menu
+        .item
+        .lock()
+        .ok()
+        .and_then(|item| item.clone());
+    if let Some(item) = item {
+        let _ = item.set_enabled(enabled);
+    }
+}
+
 #[tauri::command]
 fn load_rls_state(store: tauri::State<StateStore>) -> StoredState {
     store.load()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_rls_state(
     store: tauri::State<StateStore>,
+    history_menu: tauri::State<HistoryMenuState>,
     state: StateUpdate,
 ) -> Result<SaveReport, String> {
-    store.save(state)
+    let result = store.save(state);
+    if result.is_ok() {
+        set_history_menu_enabled(&history_menu, store.has_history());
+    }
+    result
+}
+
+#[tauri::command(async)]
+fn load_rls_history(store: tauri::State<StateStore>) -> StateHistory {
+    store.history()
+}
+
+#[tauri::command(async)]
+fn rls_history_available(
+    store: tauri::State<StateStore>,
+    history_menu: tauri::State<HistoryMenuState>,
+) -> bool {
+    let available = store.has_history();
+    set_history_menu_enabled(&history_menu, available);
+    available
 }
 
 #[tauri::command]
@@ -850,12 +886,15 @@ pub fn run() {
     tauri::Builder::default()
         .manage(Mutex::new(PagerState::default()))
         .manage(StateStore::at_startup())
+        .manage(HistoryMenuState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .invoke_handler(tauri::generate_handler![
             current_dir,
             load_rls_state,
             save_rls_state,
+            load_rls_history,
+            rls_history_available,
             list_dir,
             list_dir_tree,
             open_text_file,
@@ -877,6 +916,8 @@ pub fn run() {
         .on_menu_event(|app, event| {
             if event.id() == "open" {
                 let _ = app.emit("menu-open", ());
+            } else if event.id() == "browse-history" {
+                let _ = app.emit("menu-browse-history", ());
             } else if event.id() == "restart-ruby" {
                 let result = app
                     .try_state::<RubyHost>()
@@ -896,6 +937,19 @@ pub fn run() {
         .setup(|app| {
             let menu = tauri::menu::Menu::default(app.handle())?;
             let open_item = MenuItem::with_id(app, "open", "Open...", true, Some("CmdOrCtrl+O"))?;
+            let initial_history_available = app.state::<StateStore>().has_history();
+            let browse_history_item = MenuItem::with_id(
+                app,
+                "browse-history",
+                "Browse History",
+                initial_history_available,
+                None::<&str>,
+            )?;
+            if let Some(history_menu) = app.try_state::<HistoryMenuState>() {
+                if let Ok(mut item) = history_menu.item.lock() {
+                    *item = Some(browse_history_item.clone());
+                }
+            }
             let restart_ruby_item =
                 MenuItem::with_id(app, "restart-ruby", "Restart Ruby", true, None::<&str>)?;
             let mut file_menu = None;
@@ -920,7 +974,12 @@ pub fn run() {
                     .unwrap_or(menu.items()?.len());
                 menu.insert(&view_menu, position)?;
             }
-            let ruby_menu = Submenu::with_items(app, "Ruby", true, &[&restart_ruby_item])?;
+            let ruby_menu = Submenu::with_items(
+                app,
+                "Ruby",
+                true,
+                &[&browse_history_item, &restart_ruby_item],
+            )?;
             let position = submenu_position(&menu, "View")?.unwrap_or(menu.items()?.len());
             menu.insert(&ruby_menu, position)?;
             app.set_menu(menu)?;

@@ -59,6 +59,11 @@ import {
   LoggerModel,
   type LoggerReady,
 } from "./logger";
+import {
+  HISTORY_IMPORT,
+  historyImportSteps,
+  type HistoryImportPayload,
+} from "./historyBrowser";
 import type { RubyEvent, SubmitResult } from "./console";
 
 const panes = ref<Panes>(emptyPanes());
@@ -625,6 +630,7 @@ const gapEl = ref<HTMLElement | null>(null);
 const gearButton = ref<HTMLElement | null>(null);
 const menuEl = ref<HTMLElement | null>(null);
 const menuOpen = ref(false);
+const historyAvailable = ref(false);
 const consoleRef = ref<{
   ctrlC(): Promise<void>;
   focus(): void;
@@ -766,6 +772,7 @@ function toggleDir() {
 
 function toggleMenu() {
   menuOpen.value = !menuOpen.value;
+  if (menuOpen.value) void refreshHistoryAvailable();
 }
 
 async function chooseDirectory() {
@@ -793,6 +800,75 @@ async function restartRuby() {
   } catch (e) {
     consoleRef.value?.notify("warn", `Could not restart Ruby: ${String(e)}`);
   }
+}
+
+async function refreshHistoryAvailable() {
+  try {
+    historyAvailable.value = await invoke<boolean>("rls_history_available");
+  } catch {
+    historyAvailable.value = false;
+  }
+}
+
+let historyWindow: { label: string; win: WebviewWindow } | null = null;
+let historySeq = 0;
+
+async function browseHistory() {
+  menuOpen.value = false;
+  await refreshHistoryAvailable();
+  if (!historyAvailable.value) {
+    consoleRef.value?.notify("warn", "No Ruby history is available.");
+    return;
+  }
+  if (historyWindow) {
+    await historyWindow.win.unminimize();
+    await historyWindow.win.show();
+    await historyWindow.win.setFocus();
+    return;
+  }
+  const label = `history-${++historySeq}`;
+  const win = new WebviewWindow(label, {
+    url: "index.html?history=1",
+    title: "Ruby History",
+    width: 900,
+    height: 560,
+  });
+  const current = { label, win };
+  historyWindow = current;
+  void win.once("tauri://destroyed", () => {
+    if (historyWindow === current) historyWindow = null;
+  });
+}
+
+function browseHistoryFromGear() {
+  if (!historyAvailable.value) return;
+  void browseHistory();
+}
+
+async function importHistory(payload: HistoryImportPayload) {
+  const consoleUi = consoleRef.value;
+  if (!consoleUi) return;
+  const steps = historyImportSteps(payload);
+  if (steps.length === 0) {
+    consoleUi.notify("info", "The selected history does not contain runnable Ruby source.");
+    return;
+  }
+  let imported = 0;
+  for (const step of steps) {
+    const result = await consoleUi.submit(step.code);
+    if (!result.ok) {
+      consoleUi.notify(
+        "warn",
+        `History import stopped at ${step.label}: ${result.error}`,
+      );
+      return;
+    }
+    imported++;
+  }
+  consoleUi.notify(
+    "info",
+    `Imported ${imported} ${imported === 1 ? "entry" : "entries"} from Ruby history.`,
+  );
 }
 
 function onDocPointerDown(e: PointerEvent) {
@@ -902,6 +978,7 @@ const gridStyle = computed(() => ({
 
 let resizeObserver: ResizeObserver | null = null;
 let unlistenMenuOpen: (() => void) | null = null;
+let unlistenMenuBrowse: (() => void) | null = null;
 let unlistenRuby: (() => void) | null = null;
 const unlistenEditor: (() => void)[] = [];
 
@@ -920,6 +997,8 @@ onMounted(async () => {
   document.addEventListener("keydown", onKeyDown);
 
   unlistenMenuOpen = await listen("menu-open", () => chooseDirectory());
+  unlistenMenuBrowse = await listen("menu-browse-history", () => void browseHistory());
+  void refreshHistoryAvailable();
 
   unlistenRuby = await listen<RubyEvent>("ruby-event", (e) => {
     const ev = e.payload;
@@ -976,6 +1055,12 @@ onMounted(async () => {
     }),
   );
 
+  unlistenEditor.push(
+    await listen<HistoryImportPayload>(HISTORY_IMPORT, (e) => {
+      void importHistory(e.payload);
+    }),
+  );
+
   if (middlePane.value) {
     resizeObserver = new ResizeObserver(() => {
       if (dirOpen.value) recomputeLayout();
@@ -990,6 +1075,7 @@ onUnmounted(() => {
   document.removeEventListener("keydown", onKeyDown);
   resizeObserver?.disconnect();
   unlistenMenuOpen?.();
+  unlistenMenuBrowse?.();
   unlistenRuby?.();
   unlistenEditor.forEach((u) => u());
 });
@@ -1036,6 +1122,15 @@ onUnmounted(() => {
           </div>
           <div class="menu-item" role="menuitem" @click="restartRuby">
             Restart Ruby
+          </div>
+          <div
+            class="menu-item"
+            :class="{ disabled: !historyAvailable }"
+            role="menuitem"
+            :aria-disabled="!historyAvailable"
+            @click="browseHistoryFromGear"
+          >
+            Browse History
           </div>
           <div class="menu-item" role="menuitem" @click="toggleLineWrap">
             Line wrap is {{ lineWrap ? "on" : "off" }}
@@ -1369,6 +1464,13 @@ body.dragging {
 
 .menu-item:hover {
   background-color: rgba(128, 128, 128, 0.2);
+}
+
+.menu-item.disabled,
+.menu-item.disabled:hover {
+  opacity: 0.38;
+  cursor: default;
+  background-color: transparent;
 }
 
 .dir-body {

@@ -5,7 +5,8 @@
   "windows": [
     "main",
     "editor-*",
-    "logger-*"
+    "logger-*",
+    "history-*"
   ],
   "permissions": [
     "core:default",
