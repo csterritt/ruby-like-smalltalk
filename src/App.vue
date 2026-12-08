@@ -33,6 +33,8 @@ import {
   runLines,
   scroll,
   setSplit,
+  toBottom,
+  toTop,
   type Geom,
   type PagerState,
   type Region,
@@ -346,6 +348,8 @@ const pager = ref<PagerState>({
 let pagerFresh = false;
 const activeRegion = ref<Region>("top");
 const searchQuery = ref("");
+const searchRegex = ref(false);
+const searchCase = ref(false);
 const searchStatus = ref("");
 const currentMatch = ref<(MatchSpan & { line: number }) | null>(null);
 const paneRows = ref(0);
@@ -598,7 +602,7 @@ function startBarDrag(event: PointerEvent) {
   document.body.classList.add("dragging");
 }
 
-watch(searchQuery, () => {
+watch([searchQuery, searchRegex, searchCase], () => {
   currentMatch.value = null;
   searchStatus.value = "";
 });
@@ -628,6 +632,8 @@ async function runSearch(backward: boolean) {
       line,
       col,
       backward,
+      regex: searchRegex.value,
+      caseSensitive: searchCase.value,
     });
   } catch (error) {
     if (request === searchRequest && fileView.value?.fileId === view.fileId) {
@@ -666,6 +672,16 @@ function onSearchKey(e: KeyboardEvent) {
     e.preventDefault();
     void runSearch(e.shiftKey);
   }
+}
+
+function scrollTopToStart() {
+  activeRegion.value = "top";
+  navigate((g, s) => toTop(g, s));
+}
+
+function scrollBottomToEnd() {
+  activeRegion.value = "bottom";
+  navigate((g, s) => toBottom(g, s));
 }
 
 function clearFileStatusPoll() {
@@ -731,6 +747,8 @@ async function openFile(path: string) {
   pagerFresh = true;
   activeRegion.value = "top";
   searchQuery.value = "";
+  searchRegex.value = false;
+  searchCase.value = false;
   searchStatus.value = "";
   currentMatch.value = null;
   searchRequest++;
@@ -1418,6 +1436,20 @@ onUnmounted(() => {
                   @keydown="onSearchKey"
                 />
                 <button
+                  class="bar-toggle"
+                  :class="{ on: searchRegex }"
+                  :aria-pressed="searchRegex"
+                  title="Regular expression"
+                  @click="searchRegex = !searchRegex"
+                >.*</button>
+                <button
+                  class="bar-toggle"
+                  :class="{ on: searchCase }"
+                  :aria-pressed="searchCase"
+                  title="Match case"
+                  @click="searchCase = !searchCase"
+                >aA</button>
+                <button
                   class="bar-button"
                   title="Find next"
                   @click="runSearch(false)"
@@ -1429,6 +1461,16 @@ onUnmounted(() => {
                 >↑</button>
                 <span class="bar-status">{{ searchStatus }}</span>
                 <span class="bar-spacer"></span>
+                <button
+                  class="bar-button"
+                  title="Upper pane to top"
+                  @click="scrollTopToStart"
+                >⇈</button>
+                <button
+                  class="bar-button"
+                  title="Lower pane to bottom"
+                  @click="scrollBottomToEnd"
+                >⇊</button>
                 <span
                   class="bar-handle"
                   title="Drag to move the split"
@@ -1837,6 +1879,23 @@ body.dragging {
   opacity: 0.7;
 }
 
+.bar-toggle {
+  flex: none;
+  box-sizing: border-box;
+  font: inherit;
+  line-height: 1;
+  color: #0f0f0f;
+  background-color: #f6f6f6;
+  border: 1px solid #0f0f0f;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.bar-toggle.on {
+  color: #f6f6f6;
+  background-color: #0f0f0f;
+}
+
 .bar-status {
   flex: none;
   color: #777;
@@ -1982,6 +2041,17 @@ body.dragging {
 
   .bar-input {
     border-bottom-color: #777;
+  }
+
+  .bar-toggle {
+    color: #f6f6f6;
+    background-color: #2f2f2f;
+    border-color: #f6f6f6;
+  }
+
+  .bar-toggle.on {
+    color: #2f2f2f;
+    background-color: #f6f6f6;
   }
 
   .bar-status {

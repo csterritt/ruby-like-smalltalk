@@ -217,6 +217,18 @@ export function reveal(
   };
 }
 
+export function toTop(g: Geom, s: PagerState): PagerState {
+  return normalize(g, { ...s, top: { line: 0, row: 0 } });
+}
+
+export function toBottom(g: Geom, s: PagerState): PagerState {
+  return normalize(g, {
+    ...s,
+    bottom: retreat(g, endPos(g), bottomRows(g, s)),
+    bottomAtEnd: true,
+  });
+}
+
 export function layout(g: Geom, s: PagerState): Segment[] {
   if (!isPaged(g)) {
     let total = 0;

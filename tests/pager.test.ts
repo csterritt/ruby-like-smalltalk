@@ -11,6 +11,8 @@ import {
   runLines,
   scroll,
   setSplit,
+  toBottom,
+  toTop,
   type Geom,
   type PagerState,
   type Pos,
@@ -363,6 +365,51 @@ describe("reveal", () => {
     const s2 = reveal(g, s, "bottom", 29);
     expect(s2.bottom).toEqual(at(26)); // 4 rows ending at EOF
     expect(s2.bottomAtEnd).toBe(true);
+  });
+});
+
+// ---- toTop / toBottom ----
+
+describe("toTop / toBottom", () => {
+  const g = flat(30, 10);
+
+  test("toTop resets the top region after scrolling", () => {
+    const s = normalize(g, state(5, at(0), at(20)));
+    const scrolled = scroll(g, s, "top", 10);
+    expect(scrolled.top).toEqual(at(10));
+    const back = toTop(g, scrolled);
+    expect(back.top).toEqual(at(0));
+    expect(back.bottom).toEqual(scrolled.bottom); // untouched
+  });
+
+  test("toBottom anchors the bottom region to EOF", () => {
+    const s = normalize(g, state(5, at(3), at(10)));
+    const s2 = toBottom(g, s);
+    // bottom region is 4 rows: lines 26..29
+    expect(s2.bottom).toEqual(at(26));
+    expect(s2.bottomAtEnd).toBe(true);
+    expect(s2.top).toEqual(at(3));
+    // scrolling up clears it, toBottom restores it
+    const up = scroll(g, s2, "bottom", -3);
+    expect(up.bottomAtEnd).toBe(false);
+    expect(toBottom(g, up).bottom).toEqual(at(26));
+  });
+
+  test("wrapped last line anchors by rows", () => {
+    const wg = geomOf([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4], 8);
+    const s = normalize(wg, state(4, at(0), at(0)));
+    const s2 = toBottom(wg, s);
+    expect(s2.bottom).toEqual(at(11, 1)); // 3 rows: rows 1..3 of line 11
+    expect(s2.bottomAtEnd).toBe(true);
+  });
+
+  test("0-row regions are no-op safe", () => {
+    const s = normalize(g, state(0, at(0), at(20)));
+    expect(toTop(g, s)).toEqual({ ...s, top: at(0) });
+    const s2 = normalize(g, state(9, at(5), at(25)));
+    const s3 = toBottom(g, s2);
+    expect(s3.bottomAtEnd).toBe(true);
+    expect(s3.top).toEqual(at(5));
   });
 });
 

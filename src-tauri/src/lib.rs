@@ -656,24 +656,33 @@ fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-// Byte offsets of every match of `query` in `text`. The compare is
-// ASCII-case-insensitive at the byte level; non-ASCII bytes must match
-// exactly, which keeps every hit on UTF-8 char boundaries.
-fn find_matches(text: &str, query: &[u8]) -> Vec<usize> {
-    let bytes = text.as_bytes();
-    if query.is_empty() || bytes.len() < query.len() {
-        return Vec::new();
+// (byte offset, byte len) of every match in `text`, one candidate per
+// distinct start position; zero-length matches are skipped.
+fn find_matches(re: &regex::Regex, text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(m) = re.find_at(text, pos) {
+        if m.is_empty() {
+            match text[m.start()..].chars().next() {
+                Some(c) => pos = m.start() + c.len_utf8(),
+                None => break,
+            }
+            continue;
+        }
+        out.push((m.start(), m.len()));
+        match text[m.start()..].chars().next() {
+            Some(c) => pos = m.start() + c.len_utf8(),
+            None => break,
+        }
     }
-    (0..=bytes.len() - query.len())
-        .filter(|&i| bytes[i..i + query.len()].eq_ignore_ascii_case(query))
-        .collect()
+    out
 }
 
-fn search_match(line: usize, text: &str, byte: usize, query_len: usize) -> SearchMatch {
+fn search_match(line: usize, text: &str, byte: usize, byte_len: usize) -> SearchMatch {
     SearchMatch {
         line,
         col: utf16_len(&text[..byte]),
-        len: utf16_len(&text[byte..byte + query_len]),
+        len: utf16_len(&text[byte..byte + byte_len]),
     }
 }
 
@@ -719,7 +728,7 @@ fn read_line_range<R: BufRead + Seek>(
     Ok(out)
 }
 
-// Search lines 0..line_count for `query` (ASCII case-insensitive literal).
+// Search lines 0..line_count with `re` (per-line matching).
 // Forward returns the first match whose start (line, col) is >= the given
 // position; backward returns the last match whose start is < it. Cols are
 // in UTF-16 code units.
@@ -727,13 +736,13 @@ fn search_indexed<R: BufRead + Seek>(
     reader: &mut R,
     offsets: &[u64],
     line_count: usize,
-    query: &[u8],
+    re: &regex::Regex,
     line: usize,
     col: usize,
     backward: bool,
     cancel: &AtomicBool,
 ) -> Result<Option<SearchMatch>, String> {
-    if query.is_empty() || line_count == 0 {
+    if line_count == 0 {
         return Ok(None);
     }
     if !backward {
@@ -749,8 +758,8 @@ fn search_indexed<R: BufRead + Seek>(
             let lines = read_line_range(reader, offsets, current, chunk_end.min(line_count))?;
             for (k, text) in lines.iter().enumerate() {
                 let line_index = current + k;
-                for byte in find_matches(text, query) {
-                    let m = search_match(line_index, text, byte, query.len());
+                for (byte, len) in find_matches(re, text) {
+                    let m = search_match(line_index, text, byte, len);
                     if m.line > line || (m.line == line && m.col >= col) {
                         return Ok(Some(m));
                     }
@@ -775,8 +784,8 @@ fn search_indexed<R: BufRead + Seek>(
             let lines = read_line_range(reader, offsets, chunk_start, chunk_end)?;
             for (k, text) in lines.iter().enumerate().rev() {
                 let line_index = chunk_start + k;
-                for &byte in find_matches(text, query).iter().rev() {
-                    let m = search_match(line_index, text, byte, query.len());
+                for &(byte, len) in find_matches(re, text).iter().rev() {
+                    let m = search_match(line_index, text, byte, len);
                     if m.line < line || (m.line == line && m.col < col) {
                         return Ok(Some(m));
                     }
@@ -797,12 +806,28 @@ fn search_text_file(
     line: usize,
     col: usize,
     backward: bool,
+    regex: bool,
+    case_sensitive: bool,
     state: tauri::State<'_, Mutex<PagerState>>,
 ) -> Result<Option<SearchMatch>, String> {
     let indexed = current_indexed(state.inner(), file_id)?;
     if query.is_empty() {
         return Ok(None);
     }
+    let pattern = if regex {
+        query.clone()
+    } else {
+        regex::escape(&query)
+    };
+    let re = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map_err(|e| {
+            format!(
+                "Bad regex: {}",
+                e.to_string().lines().last().unwrap_or_default().trim_start_matches("error: ")
+            )
+        })?;
     let (offsets, line_count, path, cancel) = {
         let scan = indexed
             .scan
@@ -825,7 +850,7 @@ fn search_text_file(
         &mut reader,
         &offsets,
         line_count,
-        query.as_bytes(),
+        &re,
         line,
         col,
         backward,
@@ -1058,6 +1083,39 @@ mod tests {
         );
     }
 
+    fn search_re(
+        bytes: &[u8],
+        query: &str,
+        regex_mode: bool,
+        case_sensitive: bool,
+        line: usize,
+        col: usize,
+        backward: bool,
+    ) -> Result<Option<SearchMatch>, String> {
+        let mut cursor = BufReader::new(Cursor::new(bytes.to_vec()));
+        let (offsets, line_count) = index_lines(&mut cursor).unwrap();
+        let cancel = AtomicBool::new(false);
+        let pattern = if regex_mode {
+            query.to_string()
+        } else {
+            regex::escape(query)
+        };
+        let re = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!case_sensitive)
+            .build()
+            .map_err(|e| format!("Bad regex: {}", e))?;
+        search_indexed(
+            &mut cursor,
+            &offsets,
+            line_count,
+            &re,
+            line,
+            col,
+            backward,
+            &cancel,
+        )
+    }
+
     fn search(
         bytes: &[u8],
         query: &str,
@@ -1065,20 +1123,7 @@ mod tests {
         col: usize,
         backward: bool,
     ) -> Option<SearchMatch> {
-        let mut cursor = BufReader::new(Cursor::new(bytes.to_vec()));
-        let (offsets, line_count) = index_lines(&mut cursor).unwrap();
-        let cancel = AtomicBool::new(false);
-        search_indexed(
-            &mut cursor,
-            &offsets,
-            line_count,
-            query.as_bytes(),
-            line,
-            col,
-            backward,
-            &cancel,
-        )
-        .unwrap()
+        search_re(bytes, query, false, false, line, col, backward).unwrap()
     }
 
     fn m(line: usize, col: usize, len: usize) -> Option<SearchMatch> {
@@ -1162,6 +1207,43 @@ mod tests {
         assert_eq!(search(data, "", 0, 0, false), None);
         assert_eq!(search(b"", "x", 0, 0, false), None);
         assert_eq!(search(b"", "x", 0, 0, true), None);
+    }
+
+    #[test]
+    fn search_regex_patterns() {
+        let data = b"foo f1o bar\naxc abc\n";
+        assert_eq!(search_re(data, "f.o", true, true, 0, 0, false).unwrap(), m(0, 0, 3));
+        assert_eq!(search_re(data, "f.o", true, true, 0, 1, false).unwrap(), m(0, 4, 3));
+        assert_eq!(search_re(data, "a.c", true, true, 0, 0, false).unwrap(), m(1, 0, 3));
+        assert_eq!(search_re(data, r"\d", true, true, 0, 0, false).unwrap(), m(0, 5, 1));
+        // In plain mode metacharacters are literal.
+        assert_eq!(search(data, "a.c", 0, 0, false), None);
+        assert_eq!(search(b"a.c abc\n", "a.c", 0, 0, false), m(0, 0, 3));
+    }
+
+    #[test]
+    fn search_case_sensitivity() {
+        let data = b"Foo fOO\n";
+        // Plain mode: ignore-case default, case-sensitive on request.
+        assert_eq!(search_re(data, "fOO", false, true, 0, 0, false).unwrap(), m(0, 4, 3));
+        assert_eq!(search_re(data, "foo", false, false, 0, 0, false).unwrap(), m(0, 0, 3));
+        // Regex mode: same flag behavior.
+        assert_eq!(search_re(data, "fOO", true, true, 0, 0, false).unwrap(), m(0, 4, 3));
+        assert_eq!(search_re(data, "foo", true, false, 0, 0, false).unwrap(), m(0, 0, 3));
+        // Unicode case folding: É matches é when ignoring case.
+        let accented = "Élan élan\n".as_bytes();
+        assert_eq!(search(accented, "é", 0, 0, false), m(0, 0, 1));
+        assert_eq!(search_re(accented, "é", false, true, 0, 0, false).unwrap(), m(0, 5, 1));
+    }
+
+    #[test]
+    fn search_zero_length_and_invalid_regex() {
+        // A pattern that only matches empty strings finds nothing.
+        assert_eq!(search_re(b"abc\n", "x*", true, true, 0, 0, false).unwrap(), None);
+        assert_eq!(search_re(b"abc\n", "x*", true, true, 1, 0, true).unwrap(), None);
+        // Invalid regex is an error.
+        let err = search_re(b"abc\n", "a(", true, true, 0, 0, false).unwrap_err();
+        assert!(err.starts_with("Bad regex:"), "{err}");
     }
 }
 
