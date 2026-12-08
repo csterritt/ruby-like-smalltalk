@@ -17,3 +17,4 @@ Tauri + Vue + TypeScript app (bun). Run with `./go`.
 - `src-tauri/ruby/driver.rb` is embedded in the app and runs user code; `src-tauri/src/ruby.rs` owns the process (control socket + nonce markers on stdout/stderr for ordering).
 - `src/console.ts` is the pure console state machine; `src/components/RubyConsole.vue` renders it.
 - Ruby binary: `RLS_RUBY` env var, else `ruby` on PATH.
+- Kanzo: this project uses only the `ruby-like-smalltalk` project on the kanzo board. Always pass `project: "ruby-like-smalltalk"` and never list, take, or modify tasks in any other project on that server.

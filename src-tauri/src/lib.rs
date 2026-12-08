@@ -346,6 +346,7 @@ struct ScanState {
 }
 
 struct IndexedFile {
+    path: std::path::PathBuf,
     reader: Mutex<BufReader<std::fs::File>>,
     scan: Arc<Mutex<ScanState>>,
     cancel: Arc<AtomicBool>,
@@ -566,6 +567,7 @@ fn open_text_file(
     let scan = Arc::new(Mutex::new(ScanState::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let indexed = Arc::new(IndexedFile {
+        path: std::path::PathBuf::from(&path),
         reader: Mutex::new(BufReader::new(read_file)),
         scan: Arc::clone(&scan),
         cancel: Arc::clone(&cancel),
@@ -640,6 +642,195 @@ fn close_text_file(file_id: u64, state: tauri::State<'_, Mutex<PagerState>>) -> 
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchMatch {
+    line: usize,
+    col: usize, // start column in UTF-16 code units (JS string index)
+    len: usize, // match length in UTF-16 code units
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+// Byte offsets of every match of `query` in `text`. The compare is
+// ASCII-case-insensitive at the byte level; non-ASCII bytes must match
+// exactly, which keeps every hit on UTF-8 char boundaries.
+fn find_matches(text: &str, query: &[u8]) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    if query.is_empty() || bytes.len() < query.len() {
+        return Vec::new();
+    }
+    (0..=bytes.len() - query.len())
+        .filter(|&i| bytes[i..i + query.len()].eq_ignore_ascii_case(query))
+        .collect()
+}
+
+fn search_match(line: usize, text: &str, byte: usize, query_len: usize) -> SearchMatch {
+    SearchMatch {
+        line,
+        col: utf16_len(&text[..byte]),
+        len: utf16_len(&text[byte..byte + query_len]),
+    }
+}
+
+// Read lines [from, to) via the checkpoint index. `to` is capped at the
+// next checkpoint boundary internally by the caller passing ranges.
+fn read_line_range<R: BufRead + Seek>(
+    reader: &mut R,
+    offsets: &[u64],
+    from: usize,
+    to: usize,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(to - from);
+    let mut current = from;
+    let mut line = String::new();
+    while current < to {
+        let checkpoint = current / LINE_INDEX_INTERVAL;
+        let Some(&offset) = offsets.get(checkpoint) else {
+            return Err("Line is not indexed yet".to_string());
+        };
+        reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        let chunk_end = ((checkpoint + 1) * LINE_INDEX_INTERVAL).min(to);
+        let mut at_line = checkpoint * LINE_INDEX_INTERVAL;
+        while at_line < current {
+            line.clear();
+            let bytes = reader.read_line(&mut line).map_err(read_error)?;
+            if bytes == 0 {
+                return Err("File changed while reading".to_string());
+            }
+            at_line += 1;
+        }
+        while current < chunk_end {
+            line.clear();
+            let bytes = reader.read_line(&mut line).map_err(read_error)?;
+            if bytes == 0 {
+                return Err("File changed while reading".to_string());
+            }
+            out.push(trim_line_end(std::mem::take(&mut line)));
+            current += 1;
+        }
+    }
+    Ok(out)
+}
+
+// Search lines 0..line_count for `query` (ASCII case-insensitive literal).
+// Forward returns the first match whose start (line, col) is >= the given
+// position; backward returns the last match whose start is < it. Cols are
+// in UTF-16 code units.
+fn search_indexed<R: BufRead + Seek>(
+    reader: &mut R,
+    offsets: &[u64],
+    line_count: usize,
+    query: &[u8],
+    line: usize,
+    col: usize,
+    backward: bool,
+    cancel: &AtomicBool,
+) -> Result<Option<SearchMatch>, String> {
+    if query.is_empty() || line_count == 0 {
+        return Ok(None);
+    }
+    if !backward {
+        if line >= line_count {
+            return Ok(None);
+        }
+        let mut current = line;
+        while current < line_count {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let chunk_end = ((current / LINE_INDEX_INTERVAL) + 1) * LINE_INDEX_INTERVAL;
+            let lines = read_line_range(reader, offsets, current, chunk_end.min(line_count))?;
+            for (k, text) in lines.iter().enumerate() {
+                let line_index = current + k;
+                for byte in find_matches(text, query) {
+                    let m = search_match(line_index, text, byte, query.len());
+                    if m.line > line || (m.line == line && m.col >= col) {
+                        return Ok(Some(m));
+                    }
+                }
+            }
+            current = chunk_end;
+        }
+        Ok(None)
+    } else {
+        if line == 0 && col == 0 {
+            return Ok(None);
+        }
+        // Highest line that can hold a match starting before (line, col).
+        let last_line = line.min(line_count - 1);
+        let mut checkpoint = last_line / LINE_INDEX_INTERVAL;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let chunk_start = checkpoint * LINE_INDEX_INTERVAL;
+            let chunk_end = (chunk_start + LINE_INDEX_INTERVAL).min(last_line + 1);
+            let lines = read_line_range(reader, offsets, chunk_start, chunk_end)?;
+            for (k, text) in lines.iter().enumerate().rev() {
+                let line_index = chunk_start + k;
+                for &byte in find_matches(text, query).iter().rev() {
+                    let m = search_match(line_index, text, byte, query.len());
+                    if m.line < line || (m.line == line && m.col < col) {
+                        return Ok(Some(m));
+                    }
+                }
+            }
+            if checkpoint == 0 {
+                return Ok(None);
+            }
+            checkpoint -= 1;
+        }
+    }
+}
+
+#[tauri::command(async)]
+fn search_text_file(
+    file_id: u64,
+    query: String,
+    line: usize,
+    col: usize,
+    backward: bool,
+    state: tauri::State<'_, Mutex<PagerState>>,
+) -> Result<Option<SearchMatch>, String> {
+    let indexed = current_indexed(state.inner(), file_id)?;
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let (offsets, line_count, path, cancel) = {
+        let scan = indexed
+            .scan
+            .lock()
+            .map_err(|_| "File scan state unavailable".to_string())?;
+        if let Some(error) = &scan.error {
+            return Err(error.clone());
+        }
+        (
+            scan.offsets.clone(),
+            scan.final_line_count.unwrap_or(scan.scanned_lines),
+            indexed.path.clone(),
+            Arc::clone(&indexed.cancel),
+        )
+    };
+    // A fresh reader so a long search doesn't block line reads.
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(file);
+    search_indexed(
+        &mut reader,
+        &offsets,
+        line_count,
+        query.as_bytes(),
+        line,
+        col,
+        backward,
+        &cancel,
+    )
 }
 
 struct RubyHost {
@@ -791,6 +982,7 @@ mod tests {
         std::fs::write(&path, data).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         let indexed = IndexedFile {
+            path: path.clone(),
             reader: Mutex::new(BufReader::new(file)),
             scan: Arc::new(Mutex::new(ScanState {
                 offsets: vec![0, 512],
@@ -865,6 +1057,112 @@ mod tests {
             "Can't open a binary file"
         );
     }
+
+    fn search(
+        bytes: &[u8],
+        query: &str,
+        line: usize,
+        col: usize,
+        backward: bool,
+    ) -> Option<SearchMatch> {
+        let mut cursor = BufReader::new(Cursor::new(bytes.to_vec()));
+        let (offsets, line_count) = index_lines(&mut cursor).unwrap();
+        let cancel = AtomicBool::new(false);
+        search_indexed(
+            &mut cursor,
+            &offsets,
+            line_count,
+            query.as_bytes(),
+            line,
+            col,
+            backward,
+            &cancel,
+        )
+        .unwrap()
+    }
+
+    fn m(line: usize, col: usize, len: usize) -> Option<SearchMatch> {
+        Some(SearchMatch { line, col, len })
+    }
+
+    #[test]
+    fn search_forward_and_backward() {
+        let data = b"foo bar\nbaz foo\nlast foo\n";
+        // Forward from the start finds the first occurrence.
+        // Forward is inclusive of the from position: the match at (0, 0)
+        // is found even though the search starts there.
+        assert_eq!(search(data, "foo", 0, 0, false), m(0, 0, 3));
+        // Forward from just past it skips to the next line's match.
+        assert_eq!(search(data, "foo", 0, 1, false), m(1, 4, 3));
+        // Backward from the end finds the last occurrence.
+        assert_eq!(search(data, "foo", 3, 0, true), m(2, 5, 3));
+        // Backward is exclusive of the from position.
+        assert_eq!(search(data, "foo", 2, 5, true), m(1, 4, 3));
+        // Backward from (0, 0) has nothing before it.
+        assert_eq!(search(data, "foo", 0, 0, true), None);
+        // Backward from mid-line 0 still finds earlier matches on line 0.
+        assert_eq!(search(b"foo foo\n", "foo", 0, 4, true), m(0, 0, 3));
+    }
+
+    #[test]
+    fn search_multiple_matches_one_line() {
+        let data = b"aa aa aa\n";
+        assert_eq!(search(data, "aa", 0, 0, false), m(0, 0, 2));
+        assert_eq!(search(data, "aa", 0, 3, false), m(0, 3, 2));
+        // Overlapping occurrences are reported.
+        assert_eq!(search(b"aaa\n", "aa", 0, 1, false), m(0, 1, 2));
+        assert_eq!(search(data, "aa", 0, 6, true), m(0, 3, 2));
+    }
+
+    #[test]
+    fn search_is_ascii_case_insensitive() {
+        let data = b"Foo fOO bar\n";
+        assert_eq!(search(data, "foo", 0, 0, false), m(0, 0, 3));
+        assert_eq!(search(data, "FOO", 0, 1, false), m(0, 4, 3));
+        assert_eq!(search(data, "Bar", 0, 0, false), m(0, 8, 3));
+    }
+
+    #[test]
+    fn search_reports_utf16_columns() {
+        // "é😀foo": é = 2 bytes/1 unit, 😀 = 4 bytes/2 units, foo at byte 6.
+        let data = "é\u{1F600}foo x\n".as_bytes();
+        assert_eq!(search(data, "foo", 0, 0, false), m(0, 3, 3));
+        // A match after a multibyte query still reports UTF-16 len.
+        let data = "x \u{1F600}y \u{1F600}\n".as_bytes();
+        assert_eq!(search(data, "\u{1F600}", 0, 0, false), m(0, 2, 2));
+        // Col comparisons are in UTF-16 units: from col 3 the next match
+        // is the second emoji at col 6.
+        assert_eq!(search(data, "\u{1F600}", 0, 3, false), m(0, 6, 2));
+    }
+
+    #[test]
+    fn search_crosses_checkpoints() {
+        let mut data = String::new();
+        for i in 0..300 {
+            data.push_str(&format!("line {i}\n"));
+        }
+        data.push_str("needle here\n");
+        for i in 301..400 {
+            data.push_str(&format!("line {i}\n"));
+        }
+        let bytes = data.as_bytes();
+        assert_eq!(search(bytes, "needle", 0, 0, false), m(300, 0, 6));
+        // Backward from the end crosses multiple 128-line checkpoints.
+        assert_eq!(search(bytes, "needle", 401, 0, true), m(300, 0, 6));
+        // Forward search starting mid-file; "line 39" also prefixes 390.
+        assert_eq!(search(bytes, "line 39", 150, 0, false), m(390, 0, 7));
+    }
+
+    #[test]
+    fn search_not_found_and_edges() {
+        let data = b"hello\nworld\n";
+        assert_eq!(search(data, "zzz", 0, 0, false), None);
+        assert_eq!(search(data, "zzz", 2, 0, true), None);
+        assert_eq!(search(data, "hello", 1, 0, false), None); // only match is before
+        assert_eq!(search(data, "", 0, 0, false), None);
+        assert_eq!(search(b"", "x", 0, 0, false), None);
+        assert_eq!(search(b"", "x", 0, 0, true), None);
+    }
 }
 
 fn submenu_position<R: tauri::Runtime>(
@@ -901,6 +1199,7 @@ pub fn run() {
             text_file_status,
             read_text_lines,
             close_text_file,
+            search_text_file,
             ruby_check,
             ruby_eval,
             ruby_stdin,

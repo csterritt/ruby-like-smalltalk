@@ -24,16 +24,18 @@ import {
   type FileScanView,
 } from "./fileScan";
 import {
-  clampPos,
+  initialState,
   isPaged,
   layout,
-  nextPage,
-  prevPage,
-  rowDown,
-  rowUp,
+  normalize,
+  page,
+  reveal,
   runLines,
+  scroll,
+  setSplit,
   type Geom,
-  type Pos,
+  type PagerState,
+  type Region,
 } from "./pager";
 import FileName from "./components/FileName.vue";
 import GearIcon from "./components/GearIcon.vue";
@@ -300,14 +302,25 @@ const rows = ref(0);
 const colWidths = ref<number[]>([]);
 const columnGap = ref(0);
 
+interface MatchSpan {
+  col: number;
+  len: number;
+}
+
 type FileDisplaySeg =
   | {
       kind: "rows";
+      region?: Region;
       row: number;
       rows: number;
-      lines: { index: number; text: string; numberLabel: string }[];
+      lines: {
+        index: number;
+        text: string;
+        numberLabel: string;
+        match: MatchSpan | null;
+      }[];
     }
-  | { kind: "bar"; id: "top" | "bottom" };
+  | { kind: "bar" };
 
 interface FileViewState extends FileScanView {
   path: string;
@@ -323,9 +336,21 @@ interface TextFileStatus {
 
 const fileView = ref<FileViewState | null>(null);
 const fileOverlay = ref<HTMLElement | null>(null);
-const filePos = ref<Pos>({ line: 0, row: 0 });
+const fileContentEl = ref<HTMLElement | null>(null);
+const pager = ref<PagerState>({
+  split: 0,
+  top: { line: 0, row: 0 },
+  bottom: { line: 0, row: 0 },
+  bottomAtEnd: true,
+});
+let pagerFresh = false;
+const activeRegion = ref<Region>("top");
+const searchQuery = ref("");
+const searchStatus = ref("");
+const currentMatch = ref<(MatchSpan & { line: number }) | null>(null);
 const paneRows = ref(0);
 const fileRowH = ref(0);
+const fileBarWidth = ref(0);
 const filePaged = ref(false);
 const fileSegs = ref<FileDisplaySeg[]>([]);
 const lineWrap = ref(false);
@@ -334,10 +359,12 @@ const lineDigits = computed(() =>
 );
 const lineTexts = new Map<number, string>();
 const lineHeights = new Map<number, number>();
-const BAR_TEXT = "● ".repeat(1000);
 let fileRowsRequest = 0;
+let searchRequest = 0;
+let dragSplit: number | null = null;
 let wheelLines = 0;
 let wheelSteps = 0;
+let wheelRegion: Region | null = null;
 let fileOpChain: Promise<void> = Promise.resolve();
 let fileStatusTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -366,18 +393,18 @@ function fileGeom(view: FileScanView): Geom {
 }
 
 // Line indices the pager may touch: bounded walks from the start, the
-// end, and the current position.
+// end, and both region positions.
 function fileWindow(view: FileScanView): number[] {
   const L = realLineCount(view);
   const N = paneRows.value;
-  const p = filePos.value.line;
   const indices: number[] = [];
   const push = (a: number, b: number) => {
     for (let i = Math.max(0, a); i < Math.min(L, b); i++) indices.push(i);
   };
   push(0, N + 2);
   push(L - N - 2, L);
-  push(p - N - 2, p + 2 * N + 2);
+  push(pager.value.top.line - N - 2, pager.value.top.line + 2 * N + 2);
+  push(pager.value.bottom.line - N - 2, pager.value.bottom.line + 2 * N + 2);
   return indices;
 }
 
@@ -458,24 +485,32 @@ async function renderFile() {
     await ensureLines(view, fileWindow(view));
     if (request !== fileRowsRequest || fileView.value?.fileId !== view.fileId) return;
     const g = fileGeom(view);
-    filePos.value = clampPos(g, filePos.value);
     const paged = isPaged(g);
+    if (paged) {
+      pager.value = normalize(g, pagerFresh ? initialState(g) : pager.value);
+      pagerFresh = false;
+    }
     if (!paged) {
       await ensureLines(view, Array.from({ length: count }, (_, i) => i));
       if (request !== fileRowsRequest || fileView.value?.fileId !== view.fileId) return;
     }
     filePaged.value = paged;
-    fileSegs.value = layout(g, filePos.value).map((seg) =>
+    const match = currentMatch.value;
+    fileSegs.value = layout(g, pager.value).map((seg) =>
       seg.kind === "bar"
         ? seg
         : {
             kind: "rows",
+            region: seg.region,
             row: seg.row,
             rows: seg.rows,
             lines: runLines(g, seg).map((i) => ({
               index: i,
               text: lineTexts.get(i) ?? "",
               numberLabel: lineNumberLabel(view, i),
+              match: match && match.line === i
+                ? { col: match.col, len: match.len }
+                : null,
             })),
           }
     );
@@ -486,17 +521,24 @@ async function renderFile() {
   }
 }
 
-function navigate(step: (g: Geom, p: Pos) => Pos) {
+function regionHasRows(region: Region): boolean {
+  const s = pager.value;
+  return region === "top" ? s.split > 0 : paneRows.value - 1 - s.split > 0;
+}
+
+function effectiveRegion(): Region {
+  const r = activeRegion.value;
+  return regionHasRows(r) ? r : r === "top" ? "bottom" : "top";
+}
+
+function navigate(step: (g: Geom, s: PagerState) => PagerState) {
   queueFileOp(async () => {
     const view = fileView.value;
     if (!view || realLineCount(view) <= 0 || paneRows.value <= 0) return;
     await ensureLines(view, fileWindow(view));
     if (fileView.value?.fileId !== view.fileId) return;
     const g = fileGeom(view);
-    const next = step(g, clampPos(g, filePos.value));
-    if (next.line !== filePos.value.line || next.row !== filePos.value.row) {
-      filePos.value = next;
-    }
+    pager.value = step(g, normalize(g, pager.value));
     await renderFile();
   });
 }
@@ -506,9 +548,124 @@ function toggleLineWrap() {
   queueFileOp(async () => {
     lineWrap.value = !lineWrap.value;
     lineHeights.clear();
-    filePos.value = { line: filePos.value.line, row: 0 };
+    pager.value = {
+      ...pager.value,
+      top: { line: pager.value.top.line, row: 0 },
+      bottom: { line: pager.value.bottom.line, row: 0 },
+    };
     await renderFile();
   });
+}
+
+function startBarDrag(event: PointerEvent) {
+  const content = fileContentEl.value;
+  const rowH = fileRowH.value;
+  if (!content || rowH <= 0) return;
+  const handle = event.currentTarget as HTMLElement;
+  handle.setPointerCapture(event.pointerId);
+  const contentTop = content.getBoundingClientRect().top;
+
+  const onMove = (e: PointerEvent) => {
+    const N = paneRows.value;
+    dragSplit = Math.min(
+      Math.max(Math.floor((e.clientY - contentTop) / rowH), 0),
+      Math.max(0, N - 1),
+    );
+    queueFileOp(async () => {
+      if (dragSplit === null) return;
+      const split = dragSplit;
+      dragSplit = null;
+      const view = fileView.value;
+      if (!view || realLineCount(view) <= 0 || paneRows.value <= 0) return;
+      await ensureLines(view, fileWindow(view));
+      if (fileView.value?.fileId !== view.fileId) return;
+      const g = fileGeom(view);
+      pager.value = setSplit(g, normalize(g, pager.value), split);
+      await renderFile();
+    });
+  };
+  const onUp = (e: PointerEvent) => {
+    handle.releasePointerCapture(e.pointerId);
+    handle.removeEventListener("pointermove", onMove);
+    handle.removeEventListener("pointerup", onUp);
+    handle.removeEventListener("pointercancel", onUp);
+    document.body.classList.remove("dragging");
+  };
+
+  handle.addEventListener("pointermove", onMove);
+  handle.addEventListener("pointerup", onUp);
+  handle.addEventListener("pointercancel", onUp);
+  document.body.classList.add("dragging");
+}
+
+watch(searchQuery, () => {
+  currentMatch.value = null;
+  searchStatus.value = "";
+});
+
+interface SearchMatch extends MatchSpan {
+  line: number;
+}
+
+async function runSearch(backward: boolean) {
+  const view = fileView.value;
+  const query = searchQuery.value;
+  if (!view || query === "") return;
+  const request = ++searchRequest;
+  const prev = currentMatch.value;
+  const { line, col } = backward
+    ? prev
+      ? { line: prev.line, col: prev.col }
+      : { line: realLineCount(view), col: 0 }
+    : prev
+      ? { line: prev.line, col: prev.col + 1 }
+      : { line: 0, col: 0 };
+  let hit: SearchMatch | null;
+  try {
+    hit = await invoke<SearchMatch | null>("search_text_file", {
+      fileId: view.fileId,
+      query,
+      line,
+      col,
+      backward,
+    });
+  } catch (error) {
+    if (request === searchRequest && fileView.value?.fileId === view.fileId) {
+      searchStatus.value = String(error);
+    }
+    return;
+  }
+  if (request !== searchRequest || fileView.value?.fileId !== view.fileId) return;
+  if (!hit) {
+    searchStatus.value = prev ? "No more matches" : "Not found";
+    return;
+  }
+  const found = hit;
+  currentMatch.value = found;
+  searchStatus.value = "";
+  const region: Region = backward ? "bottom" : "top";
+  activeRegion.value = region;
+  queueFileOp(async () => {
+    const v = fileView.value;
+    if (!v || v.fileId !== view.fileId || paneRows.value <= 0) return;
+    const N = paneRows.value;
+    const lo = Math.max(0, found.line - N - 2);
+    const hi = found.line + 2 * N + 2;
+    const indices: number[] = [];
+    for (let i = lo; i < hi; i++) indices.push(i);
+    await ensureLines(v, indices);
+    if (fileView.value?.fileId !== v.fileId) return;
+    const g = fileGeom(v);
+    pager.value = reveal(g, normalize(g, pager.value), region, found.line);
+    await renderFile();
+  });
+}
+
+function onSearchKey(e: KeyboardEvent) {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void runSearch(e.shiftKey);
+  }
 }
 
 function clearFileStatusPoll() {
@@ -571,7 +728,13 @@ async function openFile(path: string) {
     scannedLines: 0,
     scanError: null,
   };
-  filePos.value = { line: 0, row: 0 };
+  pagerFresh = true;
+  activeRegion.value = "top";
+  searchQuery.value = "";
+  searchStatus.value = "";
+  currentMatch.value = null;
+  searchRequest++;
+  dragSplit = null;
   wheelLines = 0;
   wheelSteps = 0;
   lineTexts.clear();
@@ -597,6 +760,10 @@ function computeFileRows() {
     parseFloat(cs.borderBottomWidth);
   const rowH = measure.getBoundingClientRect().height;
   fileRowH.value = rowH;
+  fileBarWidth.value =
+    overlay.clientWidth -
+    parseFloat(cs.paddingLeft) -
+    parseFloat(cs.paddingRight);
   paneRows.value = rowH > 0 ? Math.floor(avail / rowH) : 0;
   lineHeights.clear();
   if (fileView.value) queueFileOp(() => renderFile());
@@ -609,6 +776,8 @@ function closeFile() {
   fileSegs.value = [];
   filePaged.value = false;
   fileView.value = null;
+  searchRequest++;
+  dragSplit = null;
   wheelLines = 0;
   wheelSteps = 0;
   lineTexts.clear();
@@ -905,17 +1074,22 @@ function onKeyDown(e: KeyboardEvent) {
     closeCtxMenu();
     return;
   }
-  if (fileView.value && (e.key === "PageDown" || e.key === "PageUp")) {
+  const inField = !!(e.target as HTMLElement | null)?.closest?.(
+    "input, textarea",
+  );
+  if (!inField && fileView.value && (e.key === "PageDown" || e.key === "PageUp")) {
     e.preventDefault();
     const down = e.key === "PageDown";
-    navigate((g, p) => (down ? nextPage(g, p) : prevPage(g, p)));
+    const region = effectiveRegion();
+    navigate((g, s) => page(g, s, region, down ? 1 : -1));
   }
-  if (fileView.value && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+  if (!inField && fileView.value && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
     e.preventDefault();
     const down = e.key === "ArrowDown";
-    navigate((g, p) => (down ? rowDown(g, p) : rowUp(g, p)));
+    const region = effectiveRegion();
+    navigate((g, s) => scroll(g, s, region, down ? 1 : -1));
   }
-  if (fileView.value && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+  if (!inField && fileView.value && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
     e.preventDefault();
     const overlay = fileOverlay.value;
     const charW = rowMeasure.value?.getBoundingClientRect().width || 8;
@@ -934,6 +1108,12 @@ function onFileWheel(e: WheelEvent) {
   if (!fileView.value || !filePaged.value) return;
   if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
   e.preventDefault();
+
+  const regionEl = (e.target as HTMLElement | null)?.closest?.(
+    "[data-region]",
+  ) as HTMLElement | null;
+  wheelRegion = (regionEl?.dataset.region as Region | undefined) ?? null;
+  if (wheelRegion) activeRegion.value = wheelRegion;
 
   let delta: number;
   if (e.deltaMode === 1) {
@@ -955,15 +1135,12 @@ function onFileWheel(e: WheelEvent) {
     const view = fileView.value;
     const total = Math.max(-paneRows.value, Math.min(paneRows.value, wheelSteps));
     wheelSteps = 0;
+    const region = wheelRegion ?? effectiveRegion();
     if (!view || total === 0 || paneRows.value <= 0) return;
     await ensureLines(view, fileWindow(view));
     if (fileView.value?.fileId !== view.fileId) return;
     const g = fileGeom(view);
-    let p = clampPos(g, filePos.value);
-    for (let i = 0; i < Math.abs(total); i++) {
-      p = total > 0 ? rowDown(g, p) : rowUp(g, p);
-    }
-    filePos.value = p;
+    pager.value = scroll(g, normalize(g, pager.value), region, total);
     await renderFile();
   });
 }
@@ -1197,15 +1374,17 @@ onUnmounted(() => {
           <div ref="rowMeasure" class="file-row row-measure" aria-hidden="true">{{ " " }}</div>
           <div v-if="fileView.scanError" class="dir-message">{{ fileView.scanError }}</div>
           <div v-else-if="fileView.lineCount === 0" class="dir-message">(empty)</div>
-          <div v-else class="file-content">
+          <div v-else ref="fileContentEl" class="file-content">
             <template
               v-for="(seg, si) in fileSegs"
-              :key="seg.kind === 'bar' ? `bar-${seg.id}` : `seg-${si}`"
+              :key="seg.kind === 'bar' ? 'bar' : `seg-${si}`"
             >
               <div
                 v-if="seg.kind === 'rows'"
                 class="rows-clip"
+                :data-region="seg.region"
                 :style="{ height: `${seg.rows * fileRowH}px` }"
+                @pointerdown="seg.region && (activeRegion = seg.region)"
               >
                 <div :style="{ marginTop: `${-seg.row * fileRowH}px` }">
                   <div
@@ -1217,11 +1396,45 @@ onUnmounted(() => {
                       class="line-num"
                       :style="{ width: `${lineDigits}ch` }"
                     >{{ line.numberLabel }}</div>
-                    <div class="file-row line-text">{{ line.text || " " }}</div>
+                    <div class="file-row line-text"><template v-if="line.match">{{ line.text.slice(0, line.match.col) }}<span class="match">{{ line.text.slice(line.match.col, line.match.col + line.match.len) }}</span>{{ line.text.slice(line.match.col + line.match.len) }}</template><template v-else>{{ line.text || " " }}</template></div>
                   </div>
                 </div>
               </div>
-              <div v-else class="file-row file-bar" aria-hidden="true">{{ BAR_TEXT }}</div>
+              <div
+                v-else
+                class="file-row file-bar"
+                :style="{ height: `${fileRowH}px`, width: fileBarWidth > 0 ? `${fileBarWidth}px` : '100%' }"
+              >
+                <span
+                  class="bar-handle"
+                  title="Drag to move the split"
+                  @pointerdown.prevent="startBarDrag"
+                >↕</span>
+                <span class="bar-label">Search</span>
+                <input
+                  v-model="searchQuery"
+                  class="bar-input"
+                  type="text"
+                  @keydown="onSearchKey"
+                />
+                <button
+                  class="bar-button"
+                  title="Find next"
+                  @click="runSearch(false)"
+                >↓</button>
+                <button
+                  class="bar-button"
+                  title="Find previous"
+                  @click="runSearch(true)"
+                >↑</button>
+                <span class="bar-status">{{ searchStatus }}</span>
+                <span class="bar-spacer"></span>
+                <span
+                  class="bar-handle"
+                  title="Drag to move the split"
+                  @pointerdown.prevent="startBarDrag"
+                >↕</span>
+              </div>
             </template>
           </div>
         </div>
@@ -1521,7 +1734,7 @@ body.dragging {
 }
 
 .file-view.wrap .file-content .file-row.file-bar {
-  white-space: pre;
+  white-space: nowrap;
 }
 
 .rows-clip {
@@ -1566,9 +1779,74 @@ body.dragging {
 }
 
 .file-bar {
-  width: 0;
-  min-width: 100%;
+  position: sticky;
+  left: 0;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 0.5ch;
   overflow: hidden;
+  white-space: nowrap;
+  border-top: 1px solid #0f0f0f;
+  border-bottom: 1px solid #0f0f0f;
+  user-select: none;
+}
+
+.bar-handle {
+  flex: none;
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  padding: 0 2px;
+  color: #f6f6f6;
+  background-color: #0f0f0f;
+  cursor: ns-resize;
+  touch-action: none;
+}
+
+.bar-label {
+  flex: none;
+}
+
+.bar-input {
+  flex: none;
+  width: 18ch;
+  min-width: 0;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  border-bottom: 1px solid #888;
+  padding: 0;
+  margin: 0;
+  outline: none;
+}
+
+.bar-button {
+  flex: none;
+  font: inherit;
+  line-height: 1;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.bar-button:hover {
+  opacity: 0.7;
+}
+
+.bar-status {
+  flex: none;
+  color: #777;
+}
+
+.bar-spacer {
+  flex: 1;
+}
+
+.match {
   color: #f6f6f6;
   background-color: #0f0f0f;
 }
@@ -1693,6 +1971,24 @@ body.dragging {
   }
 
   .file-bar {
+    border-top-color: #f6f6f6;
+    border-bottom-color: #f6f6f6;
+  }
+
+  .bar-handle {
+    color: #2f2f2f;
+    background-color: #f6f6f6;
+  }
+
+  .bar-input {
+    border-bottom-color: #777;
+  }
+
+  .bar-status {
+    color: #999;
+  }
+
+  .match {
     color: #2f2f2f;
     background-color: #f6f6f6;
   }

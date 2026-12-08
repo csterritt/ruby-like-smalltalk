@@ -9,38 +9,31 @@ export interface Geom {
   height: (line: number) => number; // screen rows of a line, >= 1
 }
 
+// One bar splits the pane: `split` text rows above it, N-1-split below.
+// Each region is an independent window into the file.
+export interface PagerState {
+  split: number; // text rows above the bar, 0..N-1
+  top: Pos;
+  bottom: Pos;
+  bottomAtEnd: boolean; // bottom region is anchored to EOF
+}
+
+export type Region = "top" | "bottom";
+
 export type Segment =
-  | { kind: "rows"; line: number; row: number; rows: number }
-  | { kind: "bar"; id: "top" | "bottom" };
-
-function pinCap(N: number): number {
-  return Math.max(1, Math.floor((N - 3) / 3));
-}
-
-function h0p(g: Geom): number {
-  return Math.min(g.height(0), pinCap(g.N));
-}
-
-function hLp(g: Geom): number {
-  return Math.min(g.height(g.L - 1), pinCap(g.N));
-}
-
-// Rows shown at pos 0 (before the bottom bar and last-line pin).
-function A(g: Geom): number {
-  return g.N - 1 - hLp(g);
-}
-
-// Middle rows when both bars and both pins show.
-function M(g: Geom): number {
-  return g.N - h0p(g) - 2 - hLp(g);
-}
+  | { kind: "rows"; region?: Region; line: number; row: number; rows: number }
+  | { kind: "bar" };
 
 function cmpPos(a: Pos, b: Pos): number {
   return a.line - b.line || a.row - b.row;
 }
 
+function endPos(g: Geom): Pos {
+  return { line: g.L, row: 0 };
+}
+
 export function isPaged(g: Geom): boolean {
-  if (g.N < 5) return false;
+  if (g.N < 3) return false;
   let total = 0;
   for (let i = 0; i < g.L; i++) {
     total += g.height(i);
@@ -86,100 +79,179 @@ export function retreat(g: Geom, p: Pos, k: number): Pos {
   return { line, row };
 }
 
-// Rows before p, counted from the start of the file, capped at limit + 1.
-export function absRowsUpTo(g: Geom, p: Pos, limit: number): number {
-  let total = 0;
-  for (let i = 0; i < p.line && i < g.L; i++) {
-    total += g.height(i);
-    if (total > limit) return limit + 1;
-  }
-  if (p.line < g.L) total += p.row;
-  return Math.min(total, limit + 1);
+// Earliest start from which `rows` rows reach EOF: any start after this
+// would run the region past the last row of the file.
+function maxStart(g: Geom, rows: number): Pos {
+  return retreat(g, endPos(g), rows);
 }
 
-// Rows from p to the end of the file, capped at limit + 1.
-function rowsToEnd(g: Geom, p: Pos, limit: number): number {
-  let total = 0;
-  for (let i = p.line; i < g.L; i++) {
-    total += g.height(i) - (i === p.line ? p.row : 0);
-    if (total > limit) return limit + 1;
-  }
-  return Math.min(total, limit + 1);
-}
-
-// Earliest position from which the rest of the file fits under the top
-// pin plus top bar.
-function maxPos(g: Geom): Pos {
-  return retreat(g, { line: g.L, row: 0 }, g.N - h0p(g) - 1);
-}
-
-export function clampPos(g: Geom, p: Pos): Pos {
-  if (!isPaged(g)) return { line: 0, row: 0 };
+function clampStart(g: Geom, p: Pos, rows: number): Pos {
+  if (g.L <= 0) return { line: 0, row: 0 };
   const line = Math.min(Math.max(p.line, 0), g.L - 1);
   const row = Math.min(Math.max(p.row, 0), g.height(line) - 1);
-  const mp = maxPos(g);
-  if (cmpPos({ line, row }, mp) > 0) return mp;
-  return { line, row };
+  const mp = maxStart(g, rows);
+  return cmpPos({ line, row }, mp) > 0 ? mp : { line, row };
 }
 
-export function layout(g: Geom, pos: Pos): Segment[] {
+function bottomRows(g: Geom, s: PagerState): number {
+  return g.N - 1 - s.split;
+}
+
+function regionRows(g: Geom, s: PagerState, region: Region): number {
+  return region === "top" ? s.split : bottomRows(g, s);
+}
+
+// Rows of the file from `from` up to (not including) `to`, assuming
+// from <= to.
+function rowsBetween(g: Geom, from: Pos, to: Pos): number {
+  let total = 0;
+  for (let i = from.line; i < to.line && i < g.L; i++) {
+    total += g.height(i) - (i === from.line ? from.row : 0);
+  }
+  if (to.line < g.L) total += to.row;
+  return total;
+}
+
+export function initialState(g: Geom): PagerState {
+  return {
+    split: Math.max(0, g.N - 2),
+    top: { line: 0, row: 0 },
+    bottom: retreat(g, endPos(g), 1),
+    bottomAtEnd: true,
+  };
+}
+
+export function normalize(g: Geom, s: PagerState): PagerState {
+  const split = Math.min(Math.max(s.split, 0), Math.max(0, g.N - 1));
+  const top = clampStart(g, s.top, split);
+  const brows = g.N - 1 - split;
+  const bottom = s.bottomAtEnd
+    ? maxStart(g, brows)
+    : clampStart(g, s.bottom, brows);
+  return { split, top, bottom, bottomAtEnd: s.bottomAtEnd };
+}
+
+// Curtain move: the top region keeps its start, the bottom region keeps
+// its end, and the bar slides between them.
+export function setSplit(g: Geom, s: PagerState, split: number): PagerState {
+  const next = Math.min(Math.max(split, 0), Math.max(0, g.N - 1));
+  const bottomEnd = s.bottomAtEnd
+    ? endPos(g)
+    : advance(g, s.bottom, bottomRows(g, s));
+  const bottom = retreat(g, bottomEnd, g.N - 1 - next);
+  return normalize(g, {
+    split: next,
+    top: s.top,
+    bottom,
+    bottomAtEnd: s.bottomAtEnd,
+  });
+}
+
+export function scroll(
+  g: Geom,
+  s: PagerState,
+  region: Region,
+  k: number,
+): PagerState {
+  const rows = regionRows(g, s, region);
+  const start = region === "top" ? s.top : s.bottom;
+  const moved =
+    k >= 0 ? advance(g, start, k) : retreat(g, start, -k);
+  const clamped = clampStart(g, moved, rows);
+  if (region === "top") {
+    return { ...s, top: clamped };
+  }
+  return {
+    ...s,
+    bottom: clamped,
+    bottomAtEnd: cmpPos(clamped, maxStart(g, rows)) === 0,
+  };
+}
+
+export function page(
+  g: Geom,
+  s: PagerState,
+  region: Region,
+  dir: 1 | -1,
+): PagerState {
+  const rows = regionRows(g, s, region);
+  return scroll(g, s, region, dir * Math.max(1, rows - 1));
+}
+
+// Make `line` fully visible in `region`. If the region has no rows the
+// other region is used instead.
+export function reveal(
+  g: Geom,
+  s: PagerState,
+  region: Region,
+  line: number,
+): PagerState {
+  const rows = regionRows(g, s, region);
+  if (rows <= 0) {
+    const other: Region = region === "top" ? "bottom" : "top";
+    return regionRows(g, s, other) > 0
+      ? reveal(g, s, other, line)
+      : s;
+  }
+  const target = Math.min(Math.max(line, 0), Math.max(0, g.L - 1));
+  const start = region === "top" ? s.top : s.bottom;
+  const lineEnd: Pos =
+    target + 1 < g.L
+      ? { line: target + 1, row: 0 }
+      : { line: g.L, row: 0 };
+  const visible =
+    cmpPos(start, { line: target, row: 0 }) <= 0 &&
+    rowsBetween(g, start, lineEnd) <= rows &&
+    // the line must also fit before EOF within the region
+    cmpPos(start, maxStart(g, rows)) <= 0;
+  let next = s;
+  if (!visible) {
+    const clamped = clampStart(g, { line: target, row: 0 }, rows);
+    next =
+      region === "top" ? { ...s, top: clamped } : { ...s, bottom: clamped };
+  }
+  const brows = bottomRows(g, next);
+  return {
+    ...next,
+    bottomAtEnd: cmpPos(next.bottom, maxStart(g, brows)) === 0,
+  };
+}
+
+export function layout(g: Geom, s: PagerState): Segment[] {
   if (!isPaged(g)) {
     let total = 0;
     for (let i = 0; i < g.L; i++) total += g.height(i);
     return [{ kind: "rows", line: 0, row: 0, rows: total }];
   }
-  const p = clampPos(g, pos);
-  if (p.line === 0 && p.row === 0) {
-    return [
-      { kind: "rows", line: 0, row: 0, rows: A(g) },
-      { kind: "bar", id: "bottom" },
-      { kind: "rows", line: g.L - 1, row: 0, rows: hLp(g) },
-    ];
+  const segs: Segment[] = [];
+  if (s.split > 0) {
+    segs.push({
+      kind: "rows",
+      region: "top",
+      line: s.top.line,
+      row: s.top.row,
+      rows: s.split,
+    });
   }
-  const limit = g.N - h0p(g) - 1;
-  const remaining = rowsToEnd(g, p, limit);
-  if (remaining <= limit) {
-    return [
-      { kind: "rows", line: 0, row: 0, rows: h0p(g) },
-      { kind: "bar", id: "top" },
-      { kind: "rows", line: p.line, row: p.row, rows: remaining },
-    ];
+  segs.push({ kind: "bar" });
+  const brows = bottomRows(g, s);
+  if (brows > 0) {
+    segs.push({
+      kind: "rows",
+      region: "bottom",
+      line: s.bottom.line,
+      row: s.bottom.row,
+      rows: brows,
+    });
   }
-  return [
-    { kind: "rows", line: 0, row: 0, rows: h0p(g) },
-    { kind: "bar", id: "top" },
-    { kind: "rows", line: p.line, row: p.row, rows: M(g) },
-    { kind: "bar", id: "bottom" },
-    { kind: "rows", line: g.L - 1, row: 0, rows: hLp(g) },
-  ];
-}
-
-export function nextPage(g: Geom, p: Pos): Pos {
-  const q =
-    p.line === 0 && p.row === 0 ? advance(g, p, A(g)) : advance(g, p, M(g));
-  return clampPos(g, q);
-}
-
-export function prevPage(g: Geom, p: Pos): Pos {
-  if (absRowsUpTo(g, p, A(g)) <= A(g)) return { line: 0, row: 0 };
-  const a = retreat(g, p, M(g));
-  const b = advance(g, { line: 0, row: 0 }, A(g));
-  return cmpPos(a, b) > 0 ? a : b;
-}
-
-export function rowDown(g: Geom, p: Pos): Pos {
-  const q =
-    p.line === 0 && p.row === 0 ? advance(g, p, h0p(g) + 2) : advance(g, p, 1);
-  return clampPos(g, q);
-}
-
-export function rowUp(g: Geom, p: Pos): Pos {
-  if (absRowsUpTo(g, p, h0p(g) + 2) <= h0p(g) + 2) return { line: 0, row: 0 };
-  return retreat(g, p, 1);
+  return segs;
 }
 
 // Line indices that a rows segment touches.
-export function runLines(g: Geom, seg: { line: number; row: number; rows: number }): number[] {
+export function runLines(
+  g: Geom,
+  seg: { line: number; row: number; rows: number },
+): number[] {
   const lines: number[] = [];
   let { line, row } = seg;
   let left = seg.rows;
