@@ -77,11 +77,82 @@ export interface Timers {
 const MAX_ITEM_CHARS = 2_000_000;
 const MAX_ITEMS = 5_000;
 const HISTORY_MAX = 500;
-const CSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const OSC = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ESC = "\x1b";
 
-function stripAnsi(s: string): string {
-  return s.replace(OSC, "").replace(CSI, "");
+interface OutputDecodeState {
+  pending: string;
+}
+
+function outputDecodeState(): OutputDecodeState {
+  return { pending: "" };
+}
+
+type EscapeScan = number | "incomplete" | undefined;
+
+function scanCsiOrOsc(s: string, start: number): EscapeScan {
+  const introducer = s[start + 1];
+  if (introducer === undefined) return "incomplete";
+  if (introducer === "[") {
+    let i = start + 2;
+    while (i < s.length && /[0-9;?]/.test(s[i])) i++;
+    while (i < s.length && /[ -/]/.test(s[i])) i++;
+    if (i >= s.length) return "incomplete";
+    if (/[@-~]/.test(s[i])) return i + 1;
+    return undefined;
+  }
+  if (introducer === "]") {
+    for (let i = start + 2; i < s.length; i++) {
+      if (s[i] === "\x07") return i + 1;
+      if (s[i] === ESC) {
+        if (s[i + 1] === undefined) return "incomplete";
+        if (s[i + 1] === "\\") return i + 2;
+        return undefined;
+      }
+    }
+    return "incomplete";
+  }
+  return undefined;
+}
+
+function decodeOutputChunk(state: OutputDecodeState, chunk: string): string {
+  const s = state.pending + chunk;
+  state.pending = "";
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "\r") {
+      if (i + 1 === s.length) {
+        state.pending = s.slice(i);
+        break;
+      }
+      if (s[i + 1] === "\n") {
+        out += "\n";
+        i += 2;
+      } else {
+        out += "\r";
+        i++;
+      }
+      continue;
+    }
+    if (ch !== ESC) {
+      out += ch;
+      i++;
+      continue;
+    }
+    const scan = scanCsiOrOsc(s, i);
+    if (typeof scan === "number") {
+      i = scan;
+      continue;
+    }
+    if (scan === "incomplete") {
+      state.pending = s.slice(i);
+      break;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 function itemChars(it: Item): number {
@@ -93,6 +164,43 @@ function itemChars(it: Item): number {
     default:
       return it.text.length;
   }
+}
+
+function trimError(item: Extract<Item, { kind: "error" }>, excess: number): number {
+  let left = excess;
+  while (left > 0 && item.backtrace.length > 0) {
+    const index = item.backtrace.length - 1;
+    const frame = item.backtrace[index];
+    if (frame.length <= left) {
+      item.backtrace.pop();
+      left -= frame.length;
+    } else {
+      item.backtrace[index] = frame.slice(0, frame.length - left);
+      left = 0;
+    }
+  }
+  if (left > 0) {
+    const remove = Math.min(left, item.message.length);
+    item.message = item.message.slice(0, item.message.length - remove);
+    left -= remove;
+  }
+  if (left > 0) {
+    const remove = Math.min(left, item.cls.length);
+    item.cls = item.cls.slice(0, item.cls.length - remove);
+    left -= remove;
+  }
+  return excess - left;
+}
+
+function trimItem(item: Item, excess: number): number {
+  if (item.kind === "error") return trimError(item, excess);
+  if ("text" in item && typeof item.text === "string") {
+    const remove = Math.min(excess, item.text.length);
+    const keep = item.text.length - remove;
+    item.text = item.text.slice(item.text.length - keep);
+    return remove;
+  }
+  return 0;
 }
 
 export class ConsoleModel {
@@ -108,6 +216,10 @@ export class ConsoleModel {
   private stillTimer: unknown = null;
   private modeWaiters: Array<() => void> = [];
   private pasteAbort = false;
+  private outputDecode: Record<"stdout" | "stderr", OutputDecodeState> = {
+    stdout: outputDecodeState(),
+    stderr: outputDecodeState(),
+  };
 
   constructor(backend: Backend, state: ConsoleState, timers?: Timers) {
     this.backend = backend;
@@ -146,6 +258,18 @@ export class ConsoleModel {
   private pushItem(item: Item) {
     this.state.items.push(item);
     this.enforceCaps();
+  }
+
+  private appendOutput(stream: "stdout" | "stderr", chunk: string) {
+    const text = decodeOutputChunk(this.outputDecode[stream], chunk);
+    if (text === "") return;
+    const last = this.state.items[this.state.items.length - 1];
+    if (last && last.kind === stream) {
+      (last as { text: string }).text += text;
+      this.enforceCaps();
+    } else {
+      this.pushItem({ kind: stream, text });
+    }
   }
 
   private flushEntry(cancelled: boolean) {
@@ -530,6 +654,7 @@ export class ConsoleModel {
     switch (ev.type) {
       case "started": {
         st.version = ev.version;
+        this.outputDecode = { stdout: outputDecodeState(), stderr: outputDecodeState() };
         if (ev.generation > 1) {
           this.updatePanes(staleAll(st.panes));
           this.hidden.clear();
@@ -543,15 +668,7 @@ export class ConsoleModel {
         break;
       }
       case "output": {
-        const text = stripAnsi(ev.text.replace(/\r\n/g, "\n"));
-        if (text === "") break;
-        const last = st.items[st.items.length - 1];
-        if (last && last.kind === ev.stream) {
-          (last as { text: string }).text += text;
-          this.enforceCaps();
-        } else {
-          this.pushItem({ kind: ev.stream, text });
-        }
+        this.appendOutput(ev.stream, ev.text);
         break;
       }
       case "result": {
@@ -630,17 +747,21 @@ export class ConsoleModel {
     let total = this.state.items.reduce((n, it) => n + itemChars(it), 0);
     while (total > MAX_ITEM_CHARS && this.state.items.length > 0) {
       const first = this.state.items[0];
+      const firstChars = itemChars(first);
       const excess = total - MAX_ITEM_CHARS;
-      if (itemChars(first) <= excess && this.state.items.length > 1) {
+      if (firstChars <= excess && this.state.items.length > 1) {
         this.state.items.shift();
-        total -= itemChars(first);
-      } else {
-        if ("text" in first && typeof first.text === "string") {
-          const keep = Math.max(0, first.text.length - excess);
-          first.text = first.text.slice(first.text.length - keep);
-        }
-        total -= excess;
+        total -= firstChars;
+        continue;
       }
+      const removed = trimItem(first, excess);
+      if (removed > 0) {
+        total -= removed;
+        continue;
+      }
+      if (this.state.items.length <= 1) break;
+      this.state.items.shift();
+      total -= firstChars;
     }
   }
 }

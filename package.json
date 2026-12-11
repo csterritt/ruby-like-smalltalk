@@ -17,10 +17,16 @@
     "vue": "^3.5.13"
   },
   "devDependencies": {
+    "@tanstack/eslint-plugin-oracles": "0.0.1",
+    "@tanstack/oracles": "0.0.6",
+    "@tauri-apps/cli": "^2",
+    "@typescript-eslint/parser": "8.75.0",
     "@vitejs/plugin-vue": "^6.0.7",
+    "eslint": "9.39.5",
+    "fast-check": "4.11.0",
     "typescript": "~6.0.3",
     "vite": "^8.0.16",
-    "vue-tsc": "^3.3.5",
-    "@tauri-apps/cli": "^2"
+    "vitest": "4.1.12",
+    "vue-tsc": "^3.3.5"
   }
 }
